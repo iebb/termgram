@@ -3,11 +3,15 @@ use anyhow::{Context, Result};
 use grammers_client::{Client, InvocationError, peer::Peer, tl};
 use grammers_session::types::{PeerKind, PeerRef};
 
-pub(super) async fn load(client: &Client, peer: PeerRef) -> Result<Info> {
+pub(super) async fn load(
+    client: &Client,
+    rpc_cache: &super::SharedRpcCache,
+    peer: PeerRef,
+) -> Result<Info> {
     if peer.id.kind() == PeerKind::User {
         user_info(client, peer).await
     } else {
-        group_info(client, peer).await
+        group_info(client, rpc_cache, peer).await
     }
 }
 
@@ -46,7 +50,11 @@ async fn user_info(client: &Client, peer: PeerRef) -> Result<Info> {
     Ok(info)
 }
 
-async fn group_info(client: &Client, peer: PeerRef) -> Result<Info> {
+async fn group_info(
+    client: &Client,
+    rpc_cache: &super::SharedRpcCache,
+    peer: PeerRef,
+) -> Result<Info> {
     let tl::enums::messages::ChatFull::Full(full) = if peer.id.kind() == PeerKind::Channel {
         client
             .invoke(&tl::functions::channels::GetFullChannel {
@@ -60,6 +68,21 @@ async fn group_info(client: &Client, peer: PeerRef) -> Result<Info> {
             })
             .await?
     };
+    if let Some(chat_id) = peer.id.bot_api_dialog_id() {
+        let (reactions, limit) = match &full.full_chat {
+            tl::enums::ChatFull::Full(f) => (f.available_reactions.clone(), f.reactions_limit),
+            tl::enums::ChatFull::ChannelFull(f) => {
+                (f.available_reactions.clone(), f.reactions_limit)
+            }
+        };
+        super::RpcCache::put_chat_reactions(
+            rpc_cache,
+            chat_id,
+            reactions.unwrap_or(tl::enums::ChatReactions::None),
+            limit,
+        )
+        .await;
+    }
     let raw = full
         .chats
         .into_iter()

@@ -80,8 +80,167 @@ struct MetadataRefresh {
     dirty: bool,
 }
 
+const MAX_LINKED_PEERS: usize = 64;
+const SERVER_CONFIG_TTL: Duration = Duration::from_hours(1);
+const DEFAULT_MUTES_TTL: Duration = Duration::from_mins(5);
+const REACTION_GLOBALS_TTL: Duration = Duration::from_mins(30);
+const CHAT_REACTIONS_TTL: Duration = Duration::from_mins(1);
+const MAX_CHAT_REACTIONS_CACHE: usize = 64;
+
+#[derive(Clone)]
+pub(super) struct CachedServerConfig {
+    fetched_at: Instant,
+    server_date: i64,
+    pub(super) edit_time_limit: i64,
+    pub(super) revoke_time_limit: i64,
+    pub(super) revoke_pm_time_limit: i64,
+    pub(super) revoke_pm_inbox: bool,
+}
+
+impl CachedServerConfig {
+    pub(super) fn current_server_date(&self) -> i64 {
+        self.server_date
+            .saturating_add(i64::try_from(self.fetched_at.elapsed().as_secs()).unwrap_or(0))
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ReactionGlobals {
+    pub(super) premium: bool,
+    pub(super) available: tl::enums::messages::AvailableReactions,
+    pub(super) app_config: tl::enums::help::AppConfig,
+}
+
+#[derive(Default)]
+pub(super) struct RpcCache {
+    server_config: Option<CachedServerConfig>,
+    default_mutes: Option<(Instant, (i64, i64))>,
+    reaction_globals: Option<(Instant, ReactionGlobals)>,
+    chat_reactions: HashMap<ChatId, (Instant, (tl::enums::ChatReactions, Option<i32>))>,
+}
+
+pub(super) type SharedRpcCache = Arc<tokio::sync::RwLock<RpcCache>>;
+
+impl RpcCache {
+    pub(super) async fn server_config(
+        cache: &SharedRpcCache,
+        client: &Client,
+    ) -> Result<CachedServerConfig> {
+        if let Some(config) = cache
+            .read()
+            .await
+            .server_config
+            .as_ref()
+            .filter(|c| c.fetched_at.elapsed() < SERVER_CONFIG_TTL)
+        {
+            return Ok(config.clone());
+        }
+        let tl::enums::Config::Config(raw) =
+            client.invoke(&tl::functions::help::GetConfig {}).await?;
+        let cached = CachedServerConfig {
+            fetched_at: Instant::now(),
+            server_date: i64::from(raw.date),
+            edit_time_limit: i64::from(raw.edit_time_limit),
+            revoke_time_limit: i64::from(raw.revoke_time_limit),
+            revoke_pm_time_limit: i64::from(raw.revoke_pm_time_limit),
+            revoke_pm_inbox: raw.revoke_pm_inbox,
+        };
+        cache.write().await.server_config = Some(cached.clone());
+        Ok(cached)
+    }
+
+    pub(super) async fn default_mutes(
+        cache: &SharedRpcCache,
+        client: &Client,
+    ) -> Result<(i64, i64)> {
+        if let Some((at, mutes)) = cache.read().await.default_mutes
+            && at.elapsed() < DEFAULT_MUTES_TTL
+        {
+            return Ok(mutes);
+        }
+        let mutes = folders::default_mutes(client).await?;
+        cache.write().await.default_mutes = Some((Instant::now(), mutes));
+        Ok(mutes)
+    }
+
+    pub(super) async fn reaction_globals(
+        cache: &SharedRpcCache,
+        client: &Client,
+    ) -> Result<ReactionGlobals> {
+        if let Some((at, globals)) = cache.read().await.reaction_globals.as_ref()
+            && at.elapsed() < REACTION_GLOBALS_TTL
+        {
+            return Ok(globals.clone());
+        }
+        let (me, available, app_config) = tokio::try_join!(
+            async { Ok::<_, anyhow::Error>(client.get_me().await?) },
+            async {
+                Ok::<_, anyhow::Error>(
+                    client
+                        .invoke(&tl::functions::messages::GetAvailableReactions { hash: 0 })
+                        .await?,
+                )
+            },
+            async {
+                Ok::<_, anyhow::Error>(
+                    client
+                        .invoke(&tl::functions::help::GetAppConfig { hash: 0 })
+                        .await?,
+                )
+            },
+        )?;
+        let globals = ReactionGlobals {
+            premium: matches!(me.raw, tl::enums::User::User(user) if user.premium),
+            available,
+            app_config,
+        };
+        cache.write().await.reaction_globals = Some((Instant::now(), globals.clone()));
+        Ok(globals)
+    }
+
+    pub(super) async fn get_chat_reactions(
+        cache: &SharedRpcCache,
+        chat_id: ChatId,
+    ) -> Option<(tl::enums::ChatReactions, Option<i32>)> {
+        let guard = cache.read().await;
+        let (at, value) = guard.chat_reactions.get(&chat_id)?;
+        (at.elapsed() < CHAT_REACTIONS_TTL).then(|| value.clone())
+    }
+
+    pub(super) async fn put_chat_reactions(
+        cache: &SharedRpcCache,
+        chat_id: ChatId,
+        reactions: tl::enums::ChatReactions,
+        limit: Option<i32>,
+    ) {
+        let mut guard = cache.write().await;
+        if guard.chat_reactions.len() >= MAX_CHAT_REACTIONS_CACHE
+            && !guard.chat_reactions.contains_key(&chat_id)
+            && let Some(oldest) = guard
+                .chat_reactions
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(id, _)| *id)
+        {
+            guard.chat_reactions.remove(&oldest);
+        }
+        guard
+            .chat_reactions
+            .insert(chat_id, (Instant::now(), (reactions, limit)));
+    }
+
+    pub(super) async fn invalidate_chat_reactions(cache: &SharedRpcCache, chat_id: ChatId) {
+        cache.write().await.chat_reactions.remove(&chat_id);
+    }
+
+    pub(super) async fn invalidate_default_mutes(cache: &SharedRpcCache) {
+        cache.write().await.default_mutes = None;
+    }
+}
+
 #[derive(Default)]
 struct WorkerCache {
+    rpc_cache: SharedRpcCache,
     cloud_search: Option<(u64, tokio::task::AbortHandle)>,
     search_sender: Option<PeerRef>,
     notify_revision: u64,
@@ -101,6 +260,7 @@ struct WorkerCache {
     /// Peers opened explicitly through supported Telegram links remain usable
     /// even when they are not part of the account's dialog snapshot.
     linked_peers: HashSet<ChatId>,
+    linked_peer_order: VecDeque<ChatId>,
     /// Highest message identifier already represented by each dialog snapshot.
     top_messages: HashMap<ChatId, i32>,
     read_outbox: HashMap<ChatId, i32>,
@@ -630,25 +790,26 @@ async fn process_update(
                     cache.folders.dirty = true;
                 }
                 tl::enums::Update::Channel(update) => {
+                    let chat_id =
+                        PeerId::channel_unchecked(update.channel_id).bot_api_dialog_id_unchecked();
+                    RpcCache::invalidate_chat_reactions(&cache.rpc_cache, chat_id).await;
                     events
-                        .send(NetworkEvent::ChatInfoInvalidated {
-                            chat_id: PeerId::channel_unchecked(update.channel_id)
-                                .bot_api_dialog_id_unchecked(),
-                        })
+                        .send(NetworkEvent::ChatInfoInvalidated { chat_id })
                         .await?;
                     cache.dialogs.dirty = true;
                 }
                 tl::enums::Update::Chat(update) => {
+                    let chat_id =
+                        PeerId::chat_unchecked(update.chat_id).bot_api_dialog_id_unchecked();
+                    RpcCache::invalidate_chat_reactions(&cache.rpc_cache, chat_id).await;
                     events
-                        .send(NetworkEvent::ChatInfoInvalidated {
-                            chat_id: PeerId::chat_unchecked(update.chat_id)
-                                .bot_api_dialog_id_unchecked(),
-                        })
+                        .send(NetworkEvent::ChatInfoInvalidated { chat_id })
                         .await?;
                     cache.dialogs.dirty = true;
                 }
                 tl::enums::Update::ChatDefaultBannedRights(update) => {
                     if let Some(chat_id) = PeerId::from(update.peer.clone()).bot_api_dialog_id() {
+                        RpcCache::invalidate_chat_reactions(&cache.rpc_cache, chat_id).await;
                         events
                             .send(NetworkEvent::ChatInfoInvalidated { chat_id })
                             .await?;
@@ -657,6 +818,12 @@ async fn process_update(
                 tl::enums::Update::NotifySettings(update) => {
                     cache.notify_revision = cache.notify_revision.wrapping_add(1);
                     cache.dialogs.dirty = true;
+                    if matches!(
+                        update.peer,
+                        tl::enums::NotifyPeer::NotifyUsers | tl::enums::NotifyPeer::NotifyChats
+                    ) {
+                        RpcCache::invalidate_default_mutes(&cache.rpc_cache).await;
+                    }
                     events
                         .send(NetworkEvent::NotificationSettingsChanged)
                         .await?;
@@ -2268,6 +2435,19 @@ async fn download_preview_thumbnail(
         cache_owner,
     )
     .await
+}
+
+impl WorkerCache {
+    pub(super) fn remember_linked_peer(&mut self, chat_id: ChatId) {
+        if self.linked_peers.insert(chat_id) {
+            self.linked_peer_order.push_back(chat_id);
+            while self.linked_peers.len() > MAX_LINKED_PEERS {
+                if let Some(oldest) = self.linked_peer_order.pop_front() {
+                    self.linked_peers.remove(&oldest);
+                }
+            }
+        }
+    }
 }
 
 async fn ensure_download_dir(cache: &mut WorkerCache) -> Result<PathBuf> {

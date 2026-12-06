@@ -10,7 +10,13 @@ use grammers_client::{
 };
 use grammers_session::types::{PeerId, PeerRef};
 
-async fn original(client: &Client, peer: PeerRef, id: i32, self_id: i64) -> Result<Message> {
+async fn original(
+    client: &Client,
+    rpc_cache: &super::SharedRpcCache,
+    peer: PeerRef,
+    id: i32,
+    self_id: i64,
+) -> Result<Message> {
     let message = fetch(client, peer, id).await?;
     let tl::enums::Message::Message(raw) = &message.raw else {
         anyhow::bail!("Service messages cannot be edited")
@@ -52,10 +58,9 @@ async fn original(client: &Client, peer: PeerRef, id: i32, self_id: i64) -> Resu
                 })
         });
     if !indefinite {
-        let tl::enums::Config::Config(config) =
-            client.invoke(&tl::functions::help::GetConfig {}).await?;
+        let config = super::RpcCache::server_config(rpc_cache, client).await?;
         ensure!(
-            i64::from(config.date) - i64::from(raw.date) < i64::from(config.edit_time_limit),
+            config.current_server_date() - i64::from(raw.date) < config.edit_time_limit,
             "Telegram's editing time limit has expired"
         );
     }
@@ -91,8 +96,14 @@ async fn original(client: &Client, peer: PeerRef, id: i32, self_id: i64) -> Resu
     Ok(message)
 }
 
-pub(super) async fn load(client: &Client, peer: PeerRef, id: i32, self_id: i64) -> Result<Source> {
-    let message = original(client, peer, id, self_id).await?;
+pub(super) async fn load(
+    client: &Client,
+    rpc_cache: &super::SharedRpcCache,
+    peer: PeerRef,
+    id: i32,
+    self_id: i64,
+) -> Result<Source> {
+    let message = original(client, rpc_cache, peer, id, self_id).await?;
     Ok(Source {
         message_id: id,
         text: sanitize_terminal_text(message.text()),
@@ -103,13 +114,14 @@ pub(super) async fn load(client: &Client, peer: PeerRef, id: i32, self_id: i64) 
 
 pub(super) async fn save(
     client: &Client,
+    rpc_cache: &super::SharedRpcCache,
     peer: PeerRef,
     id: i32,
     self_id: i64,
     expected: [u8; 32],
     text: &str,
 ) -> Result<Option<Box<Message>>> {
-    let message = original(client, peer, id, self_id).await?;
+    let message = original(client, rpc_cache, peer, id, self_id).await?;
     // A previous attempt may have succeeded just before disconnection.
     if message.text() == text {
         return Ok(Some(Box::new(message)));

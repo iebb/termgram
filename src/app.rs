@@ -1618,6 +1618,18 @@ impl App {
                 // A failed fetch keeps `completion_requested` set so typing
                 // cannot loop requests; transcript senders still complete.
                 if let Ok(data) = result {
+                    const MAX_COMPLETION_CHATS: usize = 64;
+                    if self.chat_completion.len() >= MAX_COMPLETION_CHATS
+                        && !self.chat_completion.contains_key(&chat_id)
+                        && let Some(evict) = self
+                            .chat_completion
+                            .keys()
+                            .copied()
+                            .find(|id| Some(*id) != self.active_chat_id)
+                    {
+                        self.chat_completion.remove(&evict);
+                        self.completion_requested.remove(&evict);
+                    }
                     self.chat_completion.insert(chat_id, data);
                 }
                 self.refresh_completion(chat_id)
@@ -2229,6 +2241,16 @@ impl App {
             .iter()
             .find(|folder| folder.id == self.folder_id);
         let now = chrono::Utc::now().timestamp();
+        let pin_order: &[i64] = match self.folder_id {
+            0 => &self.pins.dialogs.main,
+            1 => &self.pins.dialogs.archive,
+            _ => folder.map_or(&[], |folder| folder.pinned.as_slice()),
+        };
+        let pin_positions: std::collections::HashMap<ChatId, usize> = pin_order
+            .iter()
+            .enumerate()
+            .map(|(position, &id)| (id, position))
+            .collect();
         let mut indices: Vec<_> = self
             .chats
             .iter()
@@ -2236,14 +2258,16 @@ impl App {
             .filter_map(|(index, chat)| {
                 (folder.is_none_or(|folder| folder.contains(chat, now))
                     && (query.is_empty()
-                        || chat.title.to_lowercase().contains(&query)
-                        || chat.last_message.to_lowercase().contains(&query)))
+                        || contains_case_insensitive(&chat.title, &query)
+                        || contains_case_insensitive(&chat.last_message, &query)))
                 .then_some(index)
             })
             .collect();
         indices.sort_by_key(|&index| {
             (
-                self.chat_pin_position(self.chats[index].id)
+                pin_positions
+                    .get(&self.chats[index].id)
+                    .copied()
                     .unwrap_or(usize::MAX),
                 std::cmp::Reverse(self.chats[index].last_activity),
             )
@@ -3975,6 +3999,16 @@ impl App {
         } else {
             self.chats.push(chat);
             known_chat = Some(self.chats.len() - 1);
+            if self.linked_chat_ids.len() >= 64
+                && !self.linked_chat_ids.contains(&chat_id)
+                && let Some(evict) = self
+                    .linked_chat_ids
+                    .iter()
+                    .copied()
+                    .find(|id| Some(*id) != self.active_chat_id)
+            {
+                self.linked_chat_ids.remove(&evict);
+            }
             self.linked_chat_ids.insert(chat_id);
         }
         if let Some(index) = known_chat {
@@ -4878,6 +4912,18 @@ impl App {
             });
         self.reveal_after_download
             .retain(|key| self.downloading_attachments.contains_key(key));
+    }
+}
+
+fn contains_case_insensitive(haystack: &str, lowercase_needle: &str) -> bool {
+    if haystack.is_ascii() && lowercase_needle.is_ascii() {
+        let needle = lowercase_needle.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+    } else {
+        haystack.to_lowercase().contains(lowercase_needle)
     }
 }
 

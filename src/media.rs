@@ -106,15 +106,25 @@ impl PreviewRenderer {
             })
             .collect::<Vec<_>>();
         let changed = self.targets != targets;
-        // Releasing Kitty images uses the same deletion sequence as Yazi.
-        // Re-encode retained images too, since the library tracks transmission.
+        // Releasing Kitty images uses the same deletion sequence as Yazi, so
+        // Kitty must re-encode retained images too. Other protocols (Halfblocks,
+        // Sixel, iTerm2) can retain still-visible entries in place.
         if self
             .ready
             .keys()
             .any(|key| !targets.iter().any(|(_, target)| target == key))
         {
-            cleanup();
-            self.ready.clear();
+            if self
+                .ready
+                .values()
+                .any(|protocol| matches!(protocol, SlicedProtocol::Kitty(_)))
+            {
+                cleanup();
+                self.ready.clear();
+            } else {
+                self.ready
+                    .retain(|key, _| targets.iter().any(|(_, target)| target == key));
+            }
         }
         self.targets = targets;
         if changed || force {

@@ -4,7 +4,9 @@
 use super::{ChatId, Message, NetworkEvent, Store};
 use std::{borrow::Cow, collections::BTreeMap};
 
-#[derive(Default)]
+const MAX_RECEIPTS: usize = 4_096;
+
+#[derive(Clone, Default)]
 pub(super) struct Receipts(BTreeMap<(ChatId, i32), i64>);
 
 fn scope(chat: ChatId) -> ChatId {
@@ -18,6 +20,17 @@ impl Receipts {
                 .filter(|id| **id > 0)
                 .map(|id| ((channel.unwrap_or(0), *id), revision)),
         );
+        while self.0.len() > MAX_RECEIPTS {
+            let Some(oldest_key) = self
+                .0
+                .iter()
+                .min_by_key(|(_, rev)| **rev)
+                .map(|(key, _)| *key)
+            else {
+                break;
+            };
+            self.0.remove(&oldest_key);
+        }
     }
 
     pub fn supersede(&mut self, message: &Message) {

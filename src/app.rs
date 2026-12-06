@@ -4843,6 +4843,27 @@ impl App {
     }
 
     fn prune_message_cache(&mut self) {
+        if self.messages.len() > MAX_CACHED_CHATS {
+            let active = self.active_chat_id;
+            let mut keep = self
+                .chats
+                .iter()
+                .take(MAX_CACHED_CHATS)
+                .map(|chat| chat.id)
+                .collect::<BTreeSet<_>>();
+            if let Some(chat_id) = active {
+                keep.insert(chat_id);
+            }
+            keep.extend(self.retry_message_ids.keys().copied());
+            keep.extend(self.retry_attachments.keys().map(|(chat_id, _)| *chat_id));
+            keep.extend(self.messages.iter().filter_map(|(&chat_id, messages)| {
+                messages
+                    .iter()
+                    .any(|message| message.id < 0)
+                    .then_some(chat_id)
+            }));
+            self.messages.retain(|chat_id, _| keep.contains(chat_id));
+        }
         self.downloaded_attachments
             .retain(|&(chat_id, message_id), _| {
                 self.messages
@@ -4857,28 +4878,6 @@ impl App {
             });
         self.reveal_after_download
             .retain(|key| self.downloading_attachments.contains_key(key));
-        if self.messages.len() <= MAX_CACHED_CHATS {
-            return;
-        }
-        let active = self.active_chat_id;
-        let mut keep = self
-            .chats
-            .iter()
-            .take(MAX_CACHED_CHATS)
-            .map(|chat| chat.id)
-            .collect::<BTreeSet<_>>();
-        if let Some(chat_id) = active {
-            keep.insert(chat_id);
-        }
-        keep.extend(self.retry_message_ids.keys().copied());
-        keep.extend(self.retry_attachments.keys().map(|(chat_id, _)| *chat_id));
-        keep.extend(self.messages.iter().filter_map(|(&chat_id, messages)| {
-            messages
-                .iter()
-                .any(|message| message.id < 0)
-                .then_some(chat_id)
-        }));
-        self.messages.retain(|chat_id, _| keep.contains(chat_id));
     }
 }
 

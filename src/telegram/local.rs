@@ -142,7 +142,10 @@ pub(super) async fn serve(
                     store.reconcile_cloud_search(&mut event).await?;
                     store.reconcile_snapshots(&mut event).await?;
                 }
-                let checkpoint = matches!(&event, NetworkEvent::SyncCheckpoint(_));
+                let checkpoint = matches!(
+                    &event,
+                    NetworkEvent::SyncCheckpoint(_) | NetworkEvent::CacheAccountReset { .. }
+                );
                 changes.push(event.clone());
                 if checkpoint || cloud || changes.len() >= 256 {
                     store.apply(&changes).await?;

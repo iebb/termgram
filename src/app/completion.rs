@@ -43,6 +43,15 @@ impl App {
     /// Queue the one-shot member/command fetch the first time a chat can
     /// complete. Failures leave the transcript-derived candidates working.
     pub(super) fn request_completion_data(&mut self, chat_id: ChatId) -> Option<TelegramCommand> {
+        const MAX_COMPLETION_REQUESTS: usize = 128;
+        if self.completion_requested.len() >= MAX_COMPLETION_REQUESTS
+            && !self.completion_requested.contains(&chat_id)
+            && let Some(evict) = self.completion_requested.iter().copied().find(|id| {
+                Some(*id) != self.active_chat_id && !self.chat_completion.contains_key(id)
+            })
+        {
+            self.completion_requested.remove(&evict);
+        }
         if !self.completion_requested.insert(chat_id) {
             return None;
         }
@@ -240,6 +249,9 @@ impl App {
             }
         }
         let mut value = input.value().to_owned();
+        if start > end || !value.is_char_boundary(start) || !value.is_char_boundary(end) {
+            return;
+        }
         let tail = if space { " " } else { "" };
         value.replace_range(start..end, &format!("{insert}{tail}"));
         *input = crate::input::TextInput::with_cursor(value, start + insert.len() + tail.len());

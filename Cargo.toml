@@ -40,7 +40,6 @@ ratatui = { version = "=0.30.2", default-features = false, features = ["crosster
 sha2 = "=0.11.0"
 tempfile = "=3.27.0"
 tokio = { version = "1.52", default-features = false, features = ["macros", "rt", "signal", "sync", "time", "process", "io-util"] }
-toml = "=1.1.6"
 unicode-segmentation = "1.13.3"
 unicode-width = "=0.2.2"
 url = "=2.5.8"

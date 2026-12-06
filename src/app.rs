@@ -1570,6 +1570,9 @@ impl App {
                 Vec::new()
             }
             NetworkEvent::AccountIdentity { user_id } => {
+                if self.account_user_id != Some(user_id) {
+                    self.completion = None;
+                }
                 self.account_user_id = Some(user_id);
                 Vec::new()
             }
@@ -1615,6 +1618,18 @@ impl App {
                 // A failed fetch keeps `completion_requested` set so typing
                 // cannot loop requests; transcript senders still complete.
                 if let Ok(data) = result {
+                    const MAX_COMPLETION_CHATS: usize = 64;
+                    if self.chat_completion.len() >= MAX_COMPLETION_CHATS
+                        && !self.chat_completion.contains_key(&chat_id)
+                        && let Some(evict) = self
+                            .chat_completion
+                            .keys()
+                            .copied()
+                            .find(|id| Some(*id) != self.active_chat_id)
+                    {
+                        self.chat_completion.remove(&evict);
+                        self.completion_requested.remove(&evict);
+                    }
                     self.chat_completion.insert(chat_id, data);
                 }
                 self.refresh_completion(chat_id)
@@ -2226,6 +2241,16 @@ impl App {
             .iter()
             .find(|folder| folder.id == self.folder_id);
         let now = chrono::Utc::now().timestamp();
+        let pin_order: &[i64] = match self.folder_id {
+            0 => &self.pins.dialogs.main,
+            1 => &self.pins.dialogs.archive,
+            _ => folder.map_or(&[], |folder| folder.pinned.as_slice()),
+        };
+        let pin_positions: std::collections::HashMap<ChatId, usize> = pin_order
+            .iter()
+            .enumerate()
+            .map(|(position, &id)| (id, position))
+            .collect();
         let mut indices: Vec<_> = self
             .chats
             .iter()
@@ -2233,14 +2258,16 @@ impl App {
             .filter_map(|(index, chat)| {
                 (folder.is_none_or(|folder| folder.contains(chat, now))
                     && (query.is_empty()
-                        || chat.title.to_lowercase().contains(&query)
-                        || chat.last_message.to_lowercase().contains(&query)))
+                        || contains_case_insensitive(&chat.title, &query)
+                        || contains_case_insensitive(&chat.last_message, &query)))
                 .then_some(index)
             })
             .collect();
         indices.sort_by_key(|&index| {
             (
-                self.chat_pin_position(self.chats[index].id)
+                pin_positions
+                    .get(&self.chats[index].id)
+                    .copied()
                     .unwrap_or(usize::MAX),
                 std::cmp::Reverse(self.chats[index].last_activity),
             )
@@ -2502,6 +2529,10 @@ impl App {
     }
 
     fn handle_paste(&mut self, text: &str) -> Vec<TelegramCommand> {
+        if let Some(input) = self.proxy_edit.as_mut() {
+            input.insert_str(&sanitize_terminal_line(text));
+            return Vec::new();
+        }
         if self.screen == Screen::Main && self.mode == Mode::Help && self.help.editing {
             self.help.query.insert_str(&sanitize_terminal_line(text));
             self.help.edited();
@@ -3968,6 +3999,16 @@ impl App {
         } else {
             self.chats.push(chat);
             known_chat = Some(self.chats.len() - 1);
+            if self.linked_chat_ids.len() >= 64
+                && !self.linked_chat_ids.contains(&chat_id)
+                && let Some(evict) = self
+                    .linked_chat_ids
+                    .iter()
+                    .copied()
+                    .find(|id| Some(*id) != self.active_chat_id)
+            {
+                self.linked_chat_ids.remove(&evict);
+            }
             self.linked_chat_ids.insert(chat_id);
         }
         if let Some(index) = known_chat {
@@ -4836,6 +4877,27 @@ impl App {
     }
 
     fn prune_message_cache(&mut self) {
+        if self.messages.len() > MAX_CACHED_CHATS {
+            let active = self.active_chat_id;
+            let mut keep = self
+                .chats
+                .iter()
+                .take(MAX_CACHED_CHATS)
+                .map(|chat| chat.id)
+                .collect::<BTreeSet<_>>();
+            if let Some(chat_id) = active {
+                keep.insert(chat_id);
+            }
+            keep.extend(self.retry_message_ids.keys().copied());
+            keep.extend(self.retry_attachments.keys().map(|(chat_id, _)| *chat_id));
+            keep.extend(self.messages.iter().filter_map(|(&chat_id, messages)| {
+                messages
+                    .iter()
+                    .any(|message| message.id < 0)
+                    .then_some(chat_id)
+            }));
+            self.messages.retain(|chat_id, _| keep.contains(chat_id));
+        }
         self.downloaded_attachments
             .retain(|&(chat_id, message_id), _| {
                 self.messages
@@ -4850,28 +4912,21 @@ impl App {
             });
         self.reveal_after_download
             .retain(|key| self.downloading_attachments.contains_key(key));
-        if self.messages.len() <= MAX_CACHED_CHATS {
-            return;
-        }
-        let active = self.active_chat_id;
-        let mut keep = self
-            .chats
-            .iter()
-            .take(MAX_CACHED_CHATS)
-            .map(|chat| chat.id)
-            .collect::<BTreeSet<_>>();
-        if let Some(chat_id) = active {
-            keep.insert(chat_id);
-        }
-        keep.extend(self.retry_message_ids.keys().copied());
-        keep.extend(self.retry_attachments.keys().map(|(chat_id, _)| *chat_id));
-        keep.extend(self.messages.iter().filter_map(|(&chat_id, messages)| {
-            messages
-                .iter()
-                .any(|message| message.id < 0)
-                .then_some(chat_id)
-        }));
-        self.messages.retain(|chat_id, _| keep.contains(chat_id));
+    }
+}
+
+fn contains_case_insensitive(haystack: &str, lowercase_needle: &str) -> bool {
+    if lowercase_needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && lowercase_needle.is_ascii() {
+        let needle = lowercase_needle.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+    } else {
+        haystack.to_lowercase().contains(lowercase_needle)
     }
 }
 
@@ -5061,6 +5116,19 @@ fn attachment_from_path(path: &Path) -> Attachment {
     }
 }
 
+fn spawn_detached(command: &mut Command) -> std::io::Result<()> {
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 fn reveal_path(path: &Path) -> std::io::Result<()> {
     if !path.is_file() {
         return Err(std::io::Error::new(
@@ -5068,32 +5136,29 @@ fn reveal_path(path: &Path) -> std::io::Result<()> {
             "downloaded file no longer exists",
         ));
     }
-    let mut child = reveal_path_platform(path)?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    reveal_path_platform(path)
 }
 
 #[cfg(target_os = "macos")]
-fn reveal_path_platform(path: &Path) -> std::io::Result<std::process::Child> {
-    Command::new("open").arg("-R").arg("--").arg(path).spawn()
+fn reveal_path_platform(path: &Path) -> std::io::Result<()> {
+    spawn_detached(Command::new("open").arg("-R").arg("--").arg(path))
 }
 
 #[cfg(target_os = "linux")]
-fn reveal_path_platform(path: &Path) -> std::io::Result<std::process::Child> {
-    let parent = path.parent().unwrap_or(path);
-    Command::new("xdg-open").arg(parent).spawn()
+fn reveal_path_platform(path: &Path) -> std::io::Result<()> {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let parent = resolved.parent().unwrap_or(&resolved);
+    spawn_detached(Command::new("xdg-open").arg(parent))
 }
 
 #[cfg(target_os = "windows")]
-fn reveal_path_platform(path: &Path) -> std::io::Result<std::process::Child> {
+fn reveal_path_platform(path: &Path) -> std::io::Result<()> {
     let selection = format!("/select,{}", path.display());
-    Command::new("explorer.exe").arg(selection).spawn()
+    spawn_detached(Command::new("explorer.exe").arg(selection))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn reveal_path_platform(_path: &Path) -> std::io::Result<std::process::Child> {
+fn reveal_path_platform(_path: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "revealing files is unsupported on this platform",
@@ -5112,26 +5177,26 @@ fn open_external_url(url: &str) -> std::io::Result<()> {
             "only HTTP(S) links can be opened",
         ));
     }
-    open_external_url_platform(url).map(|_| ())
+    open_external_url_platform(url)
 }
 
 #[cfg(target_os = "macos")]
-fn open_external_url_platform(url: &str) -> std::io::Result<std::process::Child> {
-    Command::new("open").arg("-u").arg(url).spawn()
+fn open_external_url_platform(url: &str) -> std::io::Result<()> {
+    spawn_detached(Command::new("open").arg("-u").arg(url))
 }
 
 #[cfg(target_os = "linux")]
-fn open_external_url_platform(url: &str) -> std::io::Result<std::process::Child> {
-    Command::new("xdg-open").arg(url).spawn()
+fn open_external_url_platform(url: &str) -> std::io::Result<()> {
+    spawn_detached(Command::new("xdg-open").arg(url))
 }
 
 #[cfg(target_os = "windows")]
-fn open_external_url_platform(url: &str) -> std::io::Result<std::process::Child> {
-    Command::new("explorer.exe").arg(url).spawn()
+fn open_external_url_platform(url: &str) -> std::io::Result<()> {
+    spawn_detached(Command::new("explorer.exe").arg(url))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn open_external_url_platform(_url: &str) -> std::io::Result<std::process::Child> {
+fn open_external_url_platform(_url: &str) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "opening links is unsupported on this platform",

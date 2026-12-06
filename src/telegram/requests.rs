@@ -129,6 +129,7 @@ enum Response {
 
 /// Capture only the peer needed by this request. The complete cache stays with
 /// the coordinator, including updates received while the RPC is running.
+#[allow(clippy::too_many_lines)]
 pub(super) fn spawn(
     command: TelegramCommand,
     client: &Client,
@@ -215,11 +216,13 @@ pub(super) fn spawn(
     };
     let notify_revision = cache.notify_revision;
     let self_id = cache.self_id;
+    let rpc_cache = cache.rpc_cache.clone();
     let client = client.clone();
     let handle = requests.spawn(async move {
         let result = Box::pin(execute(
             &command,
             &client,
+            &rpc_cache,
             peer,
             private_link,
             self_id,
@@ -284,6 +287,7 @@ async fn refresh_expired_sticker(
 async fn execute(
     command: &TelegramCommand,
     client: &Client,
+    rpc_cache: &super::SharedRpcCache,
     peer: Option<PeerRef>,
     private_link: Option<(PeerRef, String)>,
     self_id: i64,
@@ -294,7 +298,7 @@ async fn execute(
         TelegramCommand::LoadChatInfo { .. } => Ok(Response::ChatInfo(
             tokio::time::timeout(
                 std::time::Duration::from_secs(15),
-                super::chat_info::load(client, peer()?),
+                super::chat_info::load(client, rpc_cache, peer()?),
             )
             .await
             .context("Chat information timed out")??,
@@ -392,7 +396,7 @@ async fn execute(
             super::sharing::copy(client, peer()?, *message_id, *link).await?,
         )),
         TelegramCommand::ReviewDeletion { message_id, .. } => Ok(Response::Deletion(Box::new(
-            super::deletion::review(client, peer()?, *message_id, self_id).await?,
+            super::deletion::review(client, rpc_cache, peer()?, *message_id, self_id).await?,
         ))),
         TelegramCommand::DeleteMessage {
             message_id,
@@ -400,14 +404,22 @@ async fn execute(
             scope,
             ..
         } => {
-            super::deletion::delete(client, peer()?, *message_id, self_id, *revision, *scope)
-                .await?;
+            super::deletion::delete(
+                client,
+                rpc_cache,
+                peer()?,
+                *message_id,
+                self_id,
+                *revision,
+                *scope,
+            )
+            .await?;
             Ok(Response::Applied)
         }
         TelegramCommand::LoadReactions { message_id, .. } => Ok(Response::Reactions(
             tokio::time::timeout(
                 std::time::Duration::from_secs(15),
-                super::reactions::review(client, peer()?, *message_id, self_id),
+                super::reactions::review(client, rpc_cache, peer()?, *message_id, self_id),
             )
             .await
             .context("Reaction lookup timed out")??,
@@ -422,6 +434,7 @@ async fn execute(
                 std::time::Duration::from_secs(20),
                 super::reactions::change(
                     client,
+                    rpc_cache,
                     peer()?,
                     *message_id,
                     self_id,
@@ -477,7 +490,7 @@ async fn execute(
             Ok(Response::Applied)
         }
         TelegramCommand::LoadEdit { message_id, .. } => Ok(Response::EditSource(
-            super::editing::load(client, peer()?, *message_id, self_id).await?,
+            super::editing::load(client, rpc_cache, peer()?, *message_id, self_id).await?,
         )),
         TelegramCommand::EditMessage {
             message_id,
@@ -485,7 +498,16 @@ async fn execute(
             text,
             ..
         } => Ok(Response::Edited(
-            super::editing::save(client, peer()?, *message_id, self_id, *revision, text).await?,
+            super::editing::save(
+                client,
+                rpc_cache,
+                peer()?,
+                *message_id,
+                self_id,
+                *revision,
+                text,
+            )
+            .await?,
         )),
         TelegramCommand::LoadPinnedMessages { before, .. } => {
             let mut iter = client
@@ -547,7 +569,7 @@ async fn execute(
             }
             Ok(Response::Dialogs(
                 dialogs,
-                super::folders::default_mutes(client).await?,
+                super::RpcCache::default_mutes(rpc_cache, client).await?,
             ))
         }
         TelegramCommand::LoadHistory { .. } | TelegramCommand::LoadOlder { .. } => {
@@ -922,7 +944,7 @@ pub(super) async fn complete(
         }
         (TelegramCommand::OpenSaved { request_id }, Response::Saved(destination)) => {
             cache.peers.insert(destination.chat.id, destination.peer);
-            cache.linked_peers.insert(destination.chat.id);
+            cache.remember_linked_peer(destination.chat.id);
             cache_sender_name(cache, destination.peer.id, destination.name);
             NetworkEvent::SavedReady {
                 request_id,
@@ -933,7 +955,7 @@ pub(super) async fn complete(
             cache
                 .peers
                 .insert(review.destination.chat.id, review.destination.peer);
-            cache.linked_peers.insert(review.destination.chat.id);
+            cache.remember_linked_peer(review.destination.chat.id);
             cache_sender_name(cache, review.destination.peer.id, review.destination.name);
             NetworkEvent::ForwardReady {
                 request_id,
@@ -1360,7 +1382,7 @@ pub(super) async fn complete(
         },
         (TelegramCommand::ResolveTelegramLink { url }, Response::Link(chat, peer, raw)) => {
             cache.peers.insert(chat.id, peer);
-            cache.linked_peers.insert(chat.id);
+            cache.remember_linked_peer(chat.id);
             cache_sender_name(cache, peer.id, chat.title.clone());
             if chat.kind == ChatKind::Group && peer.id.kind() == PeerKind::Channel {
                 cache.visible_channel_groups.insert(chat.id);
@@ -1417,7 +1439,7 @@ pub(super) async fn complete(
 
 fn cache_invited_chat(cache: &mut WorkerCache, chat: &Chat, peer: PeerRef) {
     cache.peers.insert(chat.id, peer);
-    cache.linked_peers.insert(chat.id);
+    cache.remember_linked_peer(chat.id);
     cache_sender_name(cache, peer.id, chat.title.clone());
     if peer.id.kind() == PeerKind::Channel {
         cache.visible_channel_groups.insert(chat.id);

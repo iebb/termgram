@@ -1,6 +1,7 @@
 //! Bounded patches retained only while message snapshots are in flight.
 use std::collections::VecDeque;
 
+#[derive(Clone)]
 pub(super) struct Journal<T> {
     updates: VecDeque<(i64, T)>,
     overflow: i64,

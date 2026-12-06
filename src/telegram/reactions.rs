@@ -83,15 +83,22 @@ async fn own_choices(
 
 async fn allowed(
     client: &Client,
+    rpc_cache: &super::SharedRpcCache,
     peer: PeerRef,
 ) -> Result<(tl::enums::ChatReactions, Option<i32>)> {
+    if peer.id.kind() == PeerKind::User {
+        return Ok((
+            tl::types::ChatReactionsAll { allow_custom: true }.into(),
+            None,
+        ));
+    }
+    if let Some(chat_id) = peer.id.bot_api_dialog_id()
+        && let Some(cached) = super::RpcCache::get_chat_reactions(rpc_cache, chat_id).await
+    {
+        return Ok(cached);
+    }
     let full = match peer.id.kind() {
-        PeerKind::User => {
-            return Ok((
-                tl::types::ChatReactionsAll { allow_custom: true }.into(),
-                None,
-            ));
-        }
+        PeerKind::User => unreachable!(),
         PeerKind::Chat => {
             client
                 .invoke(&tl::functions::messages::GetFullChat {
@@ -112,7 +119,11 @@ async fn allowed(
         tl::enums::ChatFull::Full(full) => (full.available_reactions, full.reactions_limit),
         tl::enums::ChatFull::ChannelFull(full) => (full.available_reactions, full.reactions_limit),
     };
-    Ok((reactions.unwrap_or(tl::enums::ChatReactions::None), limit))
+    let reactions = reactions.unwrap_or(tl::enums::ChatReactions::None);
+    if let Some(chat_id) = peer.id.bot_api_dialog_id() {
+        super::RpcCache::put_chat_reactions(rpc_cache, chat_id, reactions.clone(), limit).await;
+    }
+    Ok((reactions, limit))
 }
 
 fn config_limit(config: &tl::enums::help::AppConfig, key: &str) -> Option<usize> {
@@ -140,29 +151,18 @@ fn config_limit(config: &tl::enums::help::AppConfig, key: &str) -> Option<usize>
 
 pub(super) async fn review(
     client: &Client,
+    rpc_cache: &super::SharedRpcCache,
     peer: PeerRef,
     message_id: i32,
     self_id: i64,
 ) -> Result<Review> {
-    let (message, me, available, config, (allowed, unique)) = tokio::try_join!(
+    let (message, globals, (allowed, unique)) = tokio::try_join!(
         super::message_actions::fetch(client, peer, message_id),
-        async { Ok::<_, anyhow::Error>(client.get_me().await?) },
-        async {
-            Ok::<_, anyhow::Error>(
-                client
-                    .invoke(&tl::functions::messages::GetAvailableReactions { hash: 0 })
-                    .await?,
-            )
-        },
-        async {
-            Ok::<_, anyhow::Error>(
-                client
-                    .invoke(&tl::functions::help::GetAppConfig { hash: 0 })
-                    .await?,
-            )
-        },
-        allowed(client, peer),
+        super::RpcCache::reaction_globals(rpc_cache, client),
+        allowed(client, rpc_cache, peer),
     )?;
+    let available = globals.available;
+    let config = globals.app_config;
     let possible = match &message.raw {
         tl::enums::Message::Message(_) => true,
         tl::enums::Message::Service(message) => message.reactions_are_possible,
@@ -173,7 +173,7 @@ pub(super) async fn review(
         ..Summary::default()
     });
     let summary = own_choices(client, peer, message_id, summary).await?;
-    let premium = matches!(me.raw, tl::enums::User::User(user) if user.premium);
+    let premium = globals.premium;
     let max_chosen = config_limit(
         &config,
         if premium {
@@ -227,13 +227,14 @@ pub(super) async fn review(
 
 pub(super) async fn change(
     client: &Client,
+    rpc_cache: &super::SharedRpcCache,
     peer: PeerRef,
     message_id: i32,
     self_id: i64,
     expected: &[Kind],
     emoji: Option<&str>,
 ) -> Result<()> {
-    let latest = review(client, peer, message_id, self_id).await?;
+    let latest = review(client, rpc_cache, peer, message_id, self_id).await?;
     ensure!(
         latest.summary.chosen() == expected,
         "Your reactions changed in another client; refresh before retrying"

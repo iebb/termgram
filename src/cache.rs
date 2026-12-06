@@ -6,7 +6,11 @@ mod polls;
 mod reactions;
 mod search;
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use libsql::{Connection, Database, TransactionBehavior, params};
@@ -17,7 +21,7 @@ use crate::{
     model::{Chat, ChatId, Delivery, Message},
 };
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 const MAX_MESSAGES: i64 = 100_000;
 const MAX_CHAT_MESSAGES: i64 = 5_000;
 
@@ -111,6 +115,9 @@ impl Store {
         }
         if version < 7 {
             transaction.execute_batch("CREATE TABLE previews (chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, path TEXT NOT NULL, source_id INTEGER, PRIMARY KEY(chat_id, message_id)); PRAGMA user_version=7;").await?;
+        }
+        if version < 8 {
+            transaction.execute_batch("CREATE INDEX global_deletions_revision ON global_deletions(revision DESC); PRAGMA user_version=8;").await?;
         }
         transaction.commit().await?;
         let revision = metadata(&connection, "revision")
@@ -413,22 +420,109 @@ impl Store {
         Ok(Some(messages))
     }
 
+    fn snapshot_state(&self) -> StoreSnapshot {
+        StoreSnapshot {
+            revision: self.revision,
+            dialog_revision: self.dialog_revision,
+            history_revisions: self.history_revisions.clone(),
+            pin_revisions: self.pin_revisions.clone(),
+            search_revision: self.search_revision,
+            contents_read: self.contents_read.clone(),
+            poll_updates: self.poll_updates.clone(),
+            reaction_updates: self.reaction_updates.clone(),
+            poll_revisions: self.poll_revisions.clone(),
+            reaction_revisions: self.reaction_revisions.clone(),
+            downloads: self.downloads.clone(),
+        }
+    }
+
+    fn restore_state(&mut self, snapshot: StoreSnapshot) {
+        self.revision = snapshot.revision;
+        self.dialog_revision = snapshot.dialog_revision;
+        self.history_revisions = snapshot.history_revisions;
+        self.pin_revisions = snapshot.pin_revisions;
+        self.search_revision = snapshot.search_revision;
+        self.contents_read = snapshot.contents_read;
+        self.poll_updates = snapshot.poll_updates;
+        self.reaction_updates = snapshot.reaction_updates;
+        self.poll_revisions = snapshot.poll_revisions;
+        self.reaction_revisions = snapshot.reaction_revisions;
+        self.downloads = snapshot.downloads;
+    }
+
     /// Commit events and any covered cursor together. Replay after an interrupted
     /// commit is idempotent, and snapshot writes cannot overwrite later updates.
     /// # Errors
     /// Returns database or encoding errors; the transaction is rolled back.
-    #[allow(clippy::too_many_lines)]
     pub async fn apply(&mut self, events: &[NetworkEvent]) -> Result<()> {
         if events.is_empty() {
             return Ok(());
         }
+        let snapshot = self.snapshot_state();
+        match self.apply_inner(events).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.restore_state(snapshot);
+                Err(error)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn apply_inner(&mut self, events: &[NetworkEvent]) -> Result<()> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .await?;
+        let mut messages_mutated = false;
+        let mut deletions_mutated = false;
         for event in events {
             self.revision += 1;
             let revision = self.revision;
+            if matches!(
+                event,
+                NetworkEvent::CloudSearchResults { .. }
+                    | NetworkEvent::CloudSearchContext { .. }
+                    | NetworkEvent::ReplyPreviews { .. }
+                    | NetworkEvent::PinnedMessages { .. }
+                    | NetworkEvent::PinnedContext { .. }
+                    | NetworkEvent::CacheAccountReset { .. }
+                    | NetworkEvent::History { .. }
+                    | NetworkEvent::OlderHistory { .. }
+                    | NetworkEvent::NewMessage(_)
+                    | NetworkEvent::CacheMessage(_)
+                    | NetworkEvent::MessageUpdated(_)
+                    | NetworkEvent::MessageSent { .. }
+                    | NetworkEvent::MessageLoaded { .. }
+                    | NetworkEvent::MessagesDeleted { .. }
+                    | NetworkEvent::AttachmentDownloaded { .. }
+                    | NetworkEvent::PreviewDownloaded { .. }
+                    | NetworkEvent::CacheInvalidated { .. }
+            ) {
+                messages_mutated = true;
+            }
+            if matches!(
+                event,
+                NetworkEvent::MessagesDeleted { .. }
+                    | NetworkEvent::CacheAccountReset { .. }
+                    | NetworkEvent::History { .. }
+                    | NetworkEvent::OlderHistory { .. }
+                    | NetworkEvent::HistoryFailed { .. }
+                    | NetworkEvent::OlderHistoryFailed { .. }
+                    | NetworkEvent::ReplyPreviews { .. }
+                    | NetworkEvent::ReplyPreviewsFailed { .. }
+                    | NetworkEvent::MessageLoaded { .. }
+                    | NetworkEvent::MessageLoadFailed { .. }
+                    | NetworkEvent::PinnedMessages { .. }
+                    | NetworkEvent::PinnedMessagesFailed { .. }
+                    | NetworkEvent::PinnedContext { .. }
+                    | NetworkEvent::CloudSearchResults { .. }
+                    | NetworkEvent::CloudSearchContext { .. }
+                    | NetworkEvent::SearchFailed { .. }
+                    | NetworkEvent::CloudSearchCancelled { .. }
+            ) {
+                deletions_mutated = true;
+            }
             match event {
                 NetworkEvent::ReactionsLoading { request_id } => {
                     self.reaction_revisions.insert(*request_id, revision);
@@ -709,7 +803,7 @@ impl Store {
                     self.search_revision = None;
                     self.contents_read = contents::Receipts::default();
                     self.downloads.clear();
-                    transaction.execute_batch("DELETE FROM chats; DELETE FROM messages; DELETE FROM metadata; DELETE FROM attachments; DELETE FROM global_deletions; DELETE FROM history_pages;").await?;
+                    transaction.execute_batch("DELETE FROM chats; DELETE FROM messages; DELETE FROM metadata; DELETE FROM attachments; DELETE FROM previews; DELETE FROM global_deletions; DELETE FROM history_pages;").await?;
                     set_metadata(&transaction, "account_id", &user_id.to_string()).await?;
                 }
                 NetworkEvent::Folders(folders) => {
@@ -756,12 +850,24 @@ impl Store {
                         .insert((*chat_id, *request_id), revision);
                 }
                 NetworkEvent::Dialogs(chats) => {
+                    let mut recent_rows = transaction
+                        .query(
+                            "SELECT id, data FROM chats WHERE revision > ?1",
+                            [self.dialog_revision],
+                        )
+                        .await?;
+                    let mut recent_chats = HashMap::new();
+                    while let Some(row) = recent_rows.next().await? {
+                        let id = row.get::<ChatId>(0)?;
+                        let data = row.get::<String>(1)?;
+                        if let Ok(current) = serde_json::from_str::<Chat>(&data) {
+                            recent_chats.insert(id, current);
+                        }
+                    }
                     for chat in chats {
                         let mut chat = chat.clone();
-                        if let Some((current, updated)) = load_chat(&transaction, chat.id).await?
-                            && updated > self.dialog_revision
-                        {
-                            chat.last_message = current.last_message;
+                        if let Some(current) = recent_chats.get(&chat.id) {
+                            chat.last_message.clone_from(&current.last_message);
                             chat.last_activity = current.last_activity;
                             chat.last_message_id = current.last_message_id;
                             chat.unread = current.unread;
@@ -1151,11 +1257,13 @@ impl Store {
                 _ => {}
             }
         }
-        transaction.execute("DELETE FROM messages WHERE (chat_id,id) IN (SELECT chat_id,id FROM messages ORDER BY timestamp DESC LIMIT -1 OFFSET ?1)", [MAX_MESSAGES]).await?;
-        transaction.execute_batch("DELETE FROM attachments WHERE NOT EXISTS(SELECT 1 FROM messages WHERE messages.chat_id=attachments.chat_id AND messages.id=attachments.message_id AND messages.data IS NOT NULL);
-            DELETE FROM previews WHERE NOT EXISTS(SELECT 1 FROM messages WHERE messages.chat_id=previews.chat_id AND messages.id=previews.message_id AND messages.data IS NOT NULL);
-            DELETE FROM history_pages WHERE oldest_id>0 AND NOT EXISTS(SELECT 1 FROM messages WHERE messages.chat_id=history_pages.chat_id AND messages.id=history_pages.oldest_id);").await?;
-        transaction.execute("DELETE FROM history_pages WHERE rowid IN (SELECT rowid FROM history_pages ORDER BY rowid DESC LIMIT -1 OFFSET ?1)", [MAX_MESSAGES]).await?;
+        if messages_mutated {
+            transaction.execute("DELETE FROM messages WHERE (chat_id,id) IN (SELECT chat_id,id FROM messages ORDER BY timestamp DESC LIMIT -1 OFFSET ?1)", [MAX_MESSAGES]).await?;
+            transaction.execute_batch("DELETE FROM attachments WHERE NOT EXISTS(SELECT 1 FROM messages WHERE messages.chat_id=attachments.chat_id AND messages.id=attachments.message_id AND messages.data IS NOT NULL);
+                DELETE FROM previews WHERE NOT EXISTS(SELECT 1 FROM messages WHERE messages.chat_id=previews.chat_id AND messages.id=previews.message_id AND messages.data IS NOT NULL);
+                DELETE FROM history_pages WHERE oldest_id>0 AND NOT EXISTS(SELECT 1 FROM messages WHERE messages.chat_id=history_pages.chat_id AND messages.id=history_pages.oldest_id);").await?;
+            transaction.execute("DELETE FROM history_pages WHERE rowid IN (SELECT rowid FROM history_pages ORDER BY rowid DESC LIMIT -1 OFFSET ?1)", [MAX_MESSAGES]).await?;
+        }
         let oldest_in_flight = self
             .history_revisions
             .values()
@@ -1166,7 +1274,9 @@ impl Store {
             .chain(self.search_revision.map(|(_, _, revision)| revision))
             .min()
             .unwrap_or(self.revision);
-        transaction.execute("DELETE FROM global_deletions WHERE revision<?1 AND id IN (SELECT id FROM global_deletions ORDER BY revision DESC LIMIT -1 OFFSET ?2)", params![oldest_in_flight, MAX_MESSAGES]).await?;
+        if deletions_mutated {
+            transaction.execute("DELETE FROM global_deletions WHERE revision<?1 AND id IN (SELECT id FROM global_deletions ORDER BY revision DESC LIMIT -1 OFFSET ?2)", params![oldest_in_flight, MAX_MESSAGES]).await?;
+        }
         set_metadata(&transaction, "revision", &self.revision.to_string()).await?;
         transaction.commit().await?;
         self.contents_read.prune(oldest_in_flight);
@@ -1174,6 +1284,20 @@ impl Store {
         self.reaction_updates.prune(oldest_in_flight);
         Ok(())
     }
+}
+
+struct StoreSnapshot {
+    revision: i64,
+    dialog_revision: i64,
+    history_revisions: BTreeMap<(ChatId, u64), i64>,
+    pin_revisions: BTreeMap<(ChatId, u64), i64>,
+    search_revision: Option<(u64, ChatId, i64)>,
+    contents_read: contents::Receipts,
+    poll_updates: polls::Journal,
+    reaction_updates: reactions::Journal,
+    poll_revisions: BTreeMap<u64, i64>,
+    reaction_revisions: BTreeMap<u64, i64>,
+    downloads: BTreeMap<(ChatId, i32), (u64, Option<i64>)>,
 }
 
 async fn prune_chat_messages(connection: &Connection, chat_id: ChatId) -> Result<()> {

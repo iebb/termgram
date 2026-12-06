@@ -555,8 +555,14 @@ impl Keymap {
     /// # Errors
     /// Returns the error from inspecting or writing the file.
     pub fn seed(path: &Path) -> std::io::Result<()> {
-        match std::fs::metadata(path) {
-            Ok(metadata) if metadata.len() > 0 || !metadata.is_file() => Ok(()),
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata)
+                if metadata.file_type().is_symlink()
+                    || !metadata.is_file()
+                    || metadata.len() > 0 =>
+            {
+                Ok(())
+            }
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
             _ => std::fs::write(path, include_str!("../examples/config.lua")),
         }

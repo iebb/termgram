@@ -1,8 +1,7 @@
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use directories::ProjectDirs;
@@ -244,12 +243,23 @@ impl Settings {
 /// # Errors
 /// Returns read or format errors without replacing an existing file.
 pub(crate) fn read_preferences<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
+    use std::io::Read as _;
+    const LIMIT: u64 = 1024 * 1024;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
         Err(error) => return Err(error.into()),
     };
-    if text.len() > 1024 * 1024 {
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        bail!("preferences must be a regular file");
+    }
+    if metadata.len() > LIMIT {
+        bail!("preferences exceed 1 MiB");
+    }
+    let file = fs::File::open(path)?;
+    let mut text = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > LIMIT {
         bail!("preferences exceed 1 MiB");
     }
     Ok(serde_json::from_str(&text)?)
@@ -285,45 +295,34 @@ pub(crate) fn write_preferences(path: &Path, contents: &[u8]) -> Result<()> {
         }
     }
 
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(SETTINGS_FILE_NAME);
-    let temporary = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
-    let result = (|| -> Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&temporary)
-            .with_context(|| format!("failed to create {}", temporary.display()))?;
-        file.write_all(contents)
-            .with_context(|| format!("failed to write {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("failed to sync {}", temporary.display()))?;
-        drop(file);
-        replace_settings_file(&temporary, path, nonce)?;
-        protect_settings_file(path)?;
-        #[cfg(unix)]
-        OpenOptions::new()
-            .read(true)
-            .open(parent)
-            .and_then(|directory| directory.sync_all())
-            .with_context(|| format!("failed to sync {}", parent.display()))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        drop(fs::remove_file(&temporary));
-    }
-    result
+    let mut temporary = tempfile::Builder::new()
+        .prefix(&format!(".{file_name}.tmp-"))
+        .tempfile_in(parent)
+        .with_context(|| format!("failed to create temporary file in {}", parent.display()))?;
+    temporary
+        .as_file_mut()
+        .write_all(contents)
+        .with_context(|| format!("failed to write {}", temporary.path().display()))?;
+    temporary
+        .as_file()
+        .sync_all()
+        .with_context(|| format!("failed to sync {}", temporary.path().display()))?;
+    temporary
+        .persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("failed to replace {}", path.display()))?;
+    protect_settings_file(path)?;
+    #[cfg(unix)]
+    fs::OpenOptions::new()
+        .read(true)
+        .open(parent)
+        .and_then(|directory| directory.sync_all())
+        .with_context(|| format!("failed to sync {}", parent.display()))?;
+    Ok(())
 }
 
 /// An ordered proxy route for Telegram connections.
@@ -354,6 +353,9 @@ pub struct ProxyResolution {
 /// Returns a human-readable reason when the value is not a `socks5://` or
 /// `http://` URL with a host and an explicit port.
 pub fn validate_proxy(value: &str) -> Result<(), String> {
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("proxy URL must not contain whitespace or control characters".to_owned());
+    }
     let url = url::Url::parse(value).map_err(|error| error.to_string())?;
     if !matches!(url.scheme(), "socks5" | "http") {
         return Err("the scheme must be socks5 or http".to_owned());
@@ -521,41 +523,6 @@ fn protect_settings_file(path: &Path) -> Result<()> {
 
 #[cfg(not(unix))]
 fn protect_settings_file(_path: &Path) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn replace_settings_file(temporary: &Path, path: &Path, _nonce: u128) -> Result<()> {
-    fs::rename(temporary, path).with_context(|| format!("failed to replace {}", path.display()))
-}
-
-#[cfg(windows)]
-fn replace_settings_file(temporary: &Path, path: &Path, nonce: u128) -> Result<()> {
-    if !path.exists() {
-        return fs::rename(temporary, path)
-            .with_context(|| format!("failed to install {}", path.display()));
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(SETTINGS_FILE_NAME);
-    let backup = path.with_file_name(format!(".{file_name}.bak-{}-{nonce}", std::process::id()));
-    fs::rename(path, &backup)
-        .with_context(|| format!("failed to stage existing {}", path.display()))?;
-    if let Err(error) = fs::rename(temporary, path) {
-        let rollback = fs::rename(&backup, path);
-        return match rollback {
-            Ok(()) => Err(error).with_context(|| format!("failed to replace {}", path.display())),
-            Err(rollback_error) => bail!(
-                "failed to replace {} ({error}) and restore backup {} ({rollback_error})",
-                path.display(),
-                backup.display()
-            ),
-        };
-    }
-    // The new file is already committed. A stale hidden backup is preferable
-    // to reporting a false save failure after the requested value took effect.
-    drop(fs::remove_file(&backup));
     Ok(())
 }
 

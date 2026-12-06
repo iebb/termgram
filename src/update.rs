@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::ffi::OsString;
 
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::config::{ReleaseChannel, Settings};
@@ -109,7 +110,10 @@ impl AutomaticCheckThrottle {
 /// Returns an error when `curl` is unavailable, GitHub cannot be reached, or
 /// GitHub returns invalid release metadata.
 pub fn check(channel: ReleaseChannel) -> Result<UpdateStatus> {
-    let temporary = TemporaryDirectory::create("check")?;
+    let temporary = tempfile::Builder::new()
+        .prefix("termgram-check-")
+        .tempdir()
+        .context("failed to create temporary update check directory")?;
     let metadata = temporary.path().join("releases.json");
     let url = match channel {
         ReleaseChannel::Stable => LATEST_URL,
@@ -226,7 +230,10 @@ pub fn run(channel: ReleaseChannel) -> Result<UpdateOutcome> {
         "termgram-{version}-{}.{}",
         platform.asset_label, platform.archive_extension
     );
-    let temporary = TemporaryDirectory::create("install")?;
+    let temporary = tempfile::Builder::new()
+        .prefix("termgram-install-")
+        .tempdir()
+        .context("failed to create temporary update install directory")?;
     let checksum_path = temporary.path().join("SHA256SUMS");
     let archive_path = temporary.path().join(&asset);
     let release_root = format!("{DOWNLOAD_ROOT}/{tag}");
@@ -282,7 +289,7 @@ fn parse_release_file(path: &Path) -> Result<Vec<Release>> {
         bail!("GitHub release metadata exceeded the size limit");
     }
     let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-    JsonCursor::new(&bytes).parse_releases()
+    parse_releases(&bytes)
 }
 
 fn select_update(
@@ -752,45 +759,39 @@ fn stage_binary(source: &Path, target: &Path) -> Result<PathBuf> {
     let parent = target
         .parent()
         .context("running executable has no parent directory")?;
-    let staged = unique_child(parent, ".tg-update", executable_suffix())?;
-    let result = (|| -> Result<()> {
-        let mut input =
-            File::open(source).with_context(|| format!("failed to read {}", source.display()))?;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o755);
-        }
-        let mut output = options
-            .open(&staged)
-            .with_context(|| format!("cannot write updates beside {}", target.display()))?;
-        std::io::copy(&mut input, &mut output)
-            .with_context(|| format!("failed to stage {}", staged.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            output
-                .set_permissions(fs::Permissions::from_mode(0o755))
-                .with_context(|| format!("failed to protect {}", staged.display()))?;
-        }
-        output
-            .sync_all()
-            .with_context(|| format!("failed to sync {}", staged.display()))?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        drop(fs::remove_file(&staged));
-        return Err(error);
+    let mut input =
+        File::open(source).with_context(|| format!("failed to read {}", source.display()))?;
+    let mut staged = tempfile::Builder::new()
+        .prefix(".tg-update-")
+        .suffix(executable_suffix())
+        .tempfile_in(parent)
+        .with_context(|| format!("cannot write updates beside {}", target.display()))?;
+    std::io::copy(&mut input, staged.as_file_mut())
+        .with_context(|| format!("failed to stage {}", staged.path().display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("failed to protect {}", staged.path().display()))?;
     }
-    Ok(staged)
+    staged
+        .as_file()
+        .sync_all()
+        .with_context(|| format!("failed to sync {}", staged.path().display()))?;
+    let (_, path) = staged
+        .keep()
+        .map_err(|error| error.error)
+        .with_context(|| format!("failed to retain staged update beside {}", target.display()))?;
+    Ok(path)
 }
 
 const fn executable_suffix() -> &'static str {
     if cfg!(windows) { ".exe" } else { "" }
 }
 
+#[cfg(windows)]
 fn unique_child(parent: &Path, prefix: &str, suffix: &str) -> Result<PathBuf> {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -980,47 +981,29 @@ fn record_check_success(path: &Path, channel: ReleaseChannel, now: u64) -> Resul
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
             .with_context(|| format!("failed to protect {}", parent.display()))?;
     }
-    let temporary = unique_child(parent, ".update-check", ".tmp")?;
-    let result = (|| -> Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&temporary)
-            .with_context(|| format!("failed to create {}", temporary.display()))?;
-        writeln!(file, "{}\t{now}", channel_name(channel))
-            .context("failed to write update-check marker")?;
-        file.sync_all()
-            .context("failed to sync update-check marker")?;
-        replace_marker(&temporary, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        drop(fs::remove_file(&temporary));
-    }
-    result
-}
-
-#[cfg(not(windows))]
-fn replace_marker(temporary: &Path, path: &Path) -> Result<()> {
-    fs::rename(temporary, path).context("failed to replace update-check marker")
-}
-
-#[cfg(windows)]
-fn replace_marker(temporary: &Path, path: &Path) -> Result<()> {
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".update-check-")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .context("failed to create temporary update-check marker")?;
+    writeln!(temporary.as_file_mut(), "{}\t{now}", channel_name(channel))
+        .context("failed to write update-check marker")?;
+    temporary
+        .as_file()
+        .sync_all()
+        .context("failed to sync update-check marker")?;
+    #[cfg(windows)]
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-            fs::remove_file(path).context("failed to clear old update-check marker")?;
-        }
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
         Ok(_) => bail!("refusing to replace an unsafe update-check marker"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("failed to inspect update-check marker"),
     }
-    fs::rename(temporary, path).context("failed to install update-check marker")
+    temporary
+        .persist(path)
+        .map_err(|error| error.error)
+        .context("failed to replace update-check marker")?;
+    Ok(())
 }
 
 const fn channel_name(channel: ReleaseChannel) -> &'static str {
@@ -1037,292 +1020,40 @@ fn unix_seconds() -> u64 {
         .as_secs()
 }
 
-struct TemporaryDirectory(PathBuf);
-
-impl TemporaryDirectory {
-    fn create(label: &str) -> Result<Self> {
-        let root = std::env::temp_dir();
-        let path = unique_child(&root, &format!("termgram-{label}"), "")?;
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder
-            .create(&path)
-            .with_context(|| format!("failed to create {}", path.display()))?;
-        Ok(Self(path))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
+#[derive(Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    prerelease: bool,
+    draft: bool,
 }
 
-impl Drop for TemporaryDirectory {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.0));
-    }
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum GitHubReleaseResponse {
+    One(GitHubRelease),
+    Many(Vec<GitHubRelease>),
 }
 
-struct JsonCursor<'a> {
-    bytes: &'a [u8],
-    position: usize,
-}
-
-impl<'a> JsonCursor<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, position: 0 }
-    }
-
-    fn parse_releases(mut self) -> Result<Vec<Release>> {
-        self.whitespace();
-        let releases = match self.peek() {
-            Some(b'[') => self.parse_release_array()?,
-            Some(b'{') => self.parse_release_object()?.into_iter().collect(),
-            _ => bail!("GitHub release metadata is not an object or array"),
-        };
-        self.whitespace();
-        if self.position != self.bytes.len() {
-            bail!("GitHub release metadata has trailing content");
-        }
-        Ok(releases)
-    }
-
-    fn parse_release_array(&mut self) -> Result<Vec<Release>> {
-        self.expect(b'[')?;
-        let mut releases = Vec::new();
-        self.whitespace();
-        if self.consume(b']') {
-            return Ok(releases);
-        }
-        loop {
-            if let Some(release) = self.parse_release_object()? {
-                releases.push(release);
-            }
-            self.whitespace();
-            if self.consume(b']') {
-                return Ok(releases);
-            }
-            self.expect(b',')?;
-        }
-    }
-
-    fn parse_release_object(&mut self) -> Result<Option<Release>> {
-        self.whitespace();
-        self.expect(b'{')?;
-        let mut tag = None;
-        let mut prerelease = None;
-        let mut draft = None;
-        self.whitespace();
-        if !self.consume(b'}') {
-            loop {
-                self.whitespace();
-                let key = self.parse_ascii_string()?;
-                self.whitespace();
-                self.expect(b':')?;
-                self.whitespace();
-                match key.as_str() {
-                    "tag_name" => tag = Some(self.parse_ascii_string()?),
-                    "prerelease" => prerelease = Some(self.parse_bool()?),
-                    "draft" => draft = Some(self.parse_bool()?),
-                    _ => self.skip_value(0)?,
-                }
-                self.whitespace();
-                if self.consume(b'}') {
-                    break;
-                }
-                self.expect(b',')?;
-            }
-        }
-        let tag = tag.context("GitHub release omitted tag_name")?;
-        let Some(version) = tag.strip_prefix('v') else {
-            return Ok(None);
-        };
-        let Some(height) = parse_version(version) else {
-            return Ok(None);
-        };
-        Ok(Some(Release {
-            version: version.to_owned(),
-            height,
-            prerelease: prerelease.context("GitHub release omitted prerelease")?,
-            draft: draft.context("GitHub release omitted draft")?,
-        }))
-    }
-
-    fn skip_value(&mut self, depth: u8) -> Result<()> {
-        if depth > 64 {
-            bail!("GitHub release metadata is nested too deeply");
-        }
-        self.whitespace();
-        match self.peek() {
-            Some(b'"') => self.skip_string(),
-            Some(b'{') => {
-                self.position += 1;
-                self.whitespace();
-                if self.consume(b'}') {
-                    return Ok(());
-                }
-                loop {
-                    self.skip_string()?;
-                    self.whitespace();
-                    self.expect(b':')?;
-                    self.skip_value(depth + 1)?;
-                    self.whitespace();
-                    if self.consume(b'}') {
-                        return Ok(());
-                    }
-                    self.expect(b',')?;
-                    self.whitespace();
-                }
-            }
-            Some(b'[') => {
-                self.position += 1;
-                self.whitespace();
-                if self.consume(b']') {
-                    return Ok(());
-                }
-                loop {
-                    self.skip_value(depth + 1)?;
-                    self.whitespace();
-                    if self.consume(b']') {
-                        return Ok(());
-                    }
-                    self.expect(b',')?;
-                }
-            }
-            Some(b't') => self.literal(b"true"),
-            Some(b'f') => self.literal(b"false"),
-            Some(b'n') => self.literal(b"null"),
-            Some(b'-' | b'0'..=b'9') => self.skip_number(),
-            _ => bail!("invalid JSON value in GitHub release metadata"),
-        }
-    }
-
-    fn parse_ascii_string(&mut self) -> Result<String> {
-        self.expect(b'"')?;
-        let mut value = String::new();
-        loop {
-            let byte = self.next().context("unterminated JSON string")?;
-            match byte {
-                b'"' => return Ok(value),
-                b'\\' => {
-                    let escaped = self.next().context("unterminated JSON escape")?;
-                    value.push(match escaped {
-                        b'"' => '"',
-                        b'\\' => '\\',
-                        b'/' => '/',
-                        b'b' => '\u{0008}',
-                        b'f' => '\u{000c}',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        _ => bail!("unsupported escape in GitHub release metadata"),
-                    });
-                }
-                0x20..=0x7e => value.push(char::from(byte)),
-                _ => bail!("non-ASCII release field in GitHub metadata"),
-            }
-        }
-    }
-
-    fn skip_string(&mut self) -> Result<()> {
-        self.expect(b'"')?;
-        loop {
-            match self.next().context("unterminated JSON string")? {
-                b'"' => return Ok(()),
-                b'\\' => match self.next().context("unterminated JSON escape")? {
-                    b'u' => {
-                        for _ in 0..4 {
-                            if !self.next().is_some_and(|byte| byte.is_ascii_hexdigit()) {
-                                bail!("invalid Unicode escape in GitHub metadata");
-                            }
-                        }
-                    }
-                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
-                    _ => bail!("invalid JSON escape in GitHub metadata"),
-                },
-                0x00..=0x1f => bail!("control byte in GitHub release metadata"),
-                _ => {}
-            }
-        }
-    }
-
-    fn parse_bool(&mut self) -> Result<bool> {
-        if self.remaining().starts_with(b"true") {
-            self.position += 4;
-            Ok(true)
-        } else if self.remaining().starts_with(b"false") {
-            self.position += 5;
-            Ok(false)
-        } else {
-            bail!("invalid Boolean in GitHub release metadata")
-        }
-    }
-
-    fn skip_number(&mut self) -> Result<()> {
-        let start = self.position;
-        while self
-            .peek()
-            .is_some_and(|byte| matches!(byte, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'))
-        {
-            self.position += 1;
-        }
-        if self.position == start {
-            bail!("invalid number in GitHub release metadata");
-        }
-        Ok(())
-    }
-
-    fn literal(&mut self, literal: &[u8]) -> Result<()> {
-        if !self.remaining().starts_with(literal) {
-            bail!("invalid literal in GitHub release metadata");
-        }
-        self.position += literal.len();
-        Ok(())
-    }
-
-    fn whitespace(&mut self) {
-        while self
-            .peek()
-            .is_some_and(|byte| matches!(byte, b' ' | b'\n' | b'\r' | b'\t'))
-        {
-            self.position += 1;
-        }
-    }
-
-    fn expect(&mut self, byte: u8) -> Result<()> {
-        self.whitespace();
-        if self.consume(byte) {
-            Ok(())
-        } else {
-            bail!("invalid GitHub release metadata")
-        }
-    }
-
-    fn consume(&mut self, byte: u8) -> bool {
-        if self.peek() == Some(byte) {
-            self.position += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.position).copied()
-    }
-
-    fn next(&mut self) -> Option<u8> {
-        let byte = self.peek()?;
-        self.position += 1;
-        Some(byte)
-    }
-
-    fn remaining(&self) -> &[u8] {
-        &self.bytes[self.position..]
-    }
+fn parse_releases(bytes: &[u8]) -> Result<Vec<Release>> {
+    let raw = match serde_json::from_slice::<GitHubReleaseResponse>(bytes)
+        .context("invalid GitHub release metadata")?
+    {
+        GitHubReleaseResponse::One(release) => vec![release],
+        GitHubReleaseResponse::Many(releases) => releases,
+    };
+    Ok(raw
+        .into_iter()
+        .filter_map(|release| {
+            let version = release.tag_name.strip_prefix('v')?;
+            let height = parse_version(version)?;
+            Some(Release {
+                version: version.to_owned(),
+                height,
+                prerelease: release.prerelease,
+                draft: release.draft,
+            })
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -1330,8 +1061,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        AutomaticCheckThrottle, CHECK_INTERVAL, JsonCursor, Release, UpdateStatus, check_is_due,
-        checksum_for_asset, current_platform, parse_version, select_update,
+        AutomaticCheckThrottle, CHECK_INTERVAL, Release, UpdateStatus, check_is_due,
+        checksum_for_asset, current_platform, parse_releases, parse_version, select_update,
     };
     use crate::config::ReleaseChannel;
 
@@ -1362,7 +1093,7 @@ mod tests {
            "assets":[{"name":"archive","nested":{"draft":true}}]},
           {"tag_name":"v0.1.7","draft":false,"prerelease":false,"assets":[]}
         ]"#;
-        let releases = JsonCursor::new(json).parse_releases().expect("releases");
+        let releases = parse_releases(json).expect("releases");
         assert_eq!(releases.len(), 2);
         assert_eq!(releases[0].height, 8);
         assert!(releases[0].prerelease);
@@ -1376,7 +1107,7 @@ mod tests {
           {"tag_name":"v1.0.0","draft":false,"prerelease":false},
           {"tag_name":"v0.1.9","draft":false,"prerelease":false}
         ]"#;
-        let releases = JsonCursor::new(json).parse_releases().expect("releases");
+        let releases = parse_releases(json).expect("releases");
         assert_eq!(releases.len(), 1);
         assert_eq!(releases[0].version, "0.1.9");
     }

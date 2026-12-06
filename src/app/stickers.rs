@@ -14,6 +14,8 @@ use std::{
 };
 
 const MAX_THUMB_DOWNLOADS: usize = 4;
+const MAX_CACHED_STICKER_SETS: usize = 32;
+const MAX_CACHED_STICKER_THUMBS: usize = 256;
 
 #[derive(Clone, Default)]
 pub struct State {
@@ -30,6 +32,32 @@ pub struct State {
     loading_thumbs: BTreeSet<i64>,
     queued_thumbs: VecDeque<StickerRef>,
     next: u64,
+}
+
+impl State {
+    fn insert_documents(&mut self, set_id: i64, state: SetDocuments) {
+        if self.documents.len() >= MAX_CACHED_STICKER_SETS
+            && !self.documents.contains_key(&set_id)
+            && let Some(evict) = self.documents.keys().copied().next()
+        {
+            self.documents.remove(&evict);
+        }
+        self.documents.insert(set_id, state);
+    }
+
+    fn insert_thumb(&mut self, document_id: i64, thumb: Thumb) {
+        if self.thumbs.len() >= MAX_CACHED_STICKER_THUMBS
+            && !self.thumbs.contains_key(&document_id)
+            && let Some(evict) = self
+                .thumbs
+                .keys()
+                .copied()
+                .find(|id| !self.loading_thumbs.contains(id))
+        {
+            self.thumbs.remove(&evict);
+        }
+        self.thumbs.insert(document_id, thumb);
+    }
 }
 
 #[derive(Clone)]
@@ -444,7 +472,7 @@ impl App {
                     Ok(path) => Thumb::Ready(path.clone()),
                     Err(_) => Thumb::Failed,
                 };
-                self.stickers.thumbs.insert(*document_id, thumb);
+                self.stickers.insert_thumb(*document_id, thumb);
                 Some(Vec::new())
             }
             NetworkEvent::StickerSendFailed {
@@ -540,7 +568,7 @@ impl App {
                 None => SetDocuments::Failed(sanitize_terminal_line(error)),
             },
         };
-        self.stickers.documents.insert(set_id, state);
+        self.stickers.insert_documents(set_id, state);
         self.clamp_sticker_selection();
     }
 
@@ -560,7 +588,7 @@ impl App {
             }
             let request_id = self.next_sticker_request();
             self.stickers.loading_thumbs.insert(sticker.id);
-            self.stickers.thumbs.insert(sticker.id, Thumb::Loading);
+            self.stickers.insert_thumb(sticker.id, Thumb::Loading);
             commands.push(TelegramCommand::DownloadStickerThumb {
                 request_id,
                 sticker,

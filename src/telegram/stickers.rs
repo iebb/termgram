@@ -189,15 +189,10 @@ pub(super) async fn download_thumb(
         file_reference: sticker.file_reference.clone(),
         size: thumb_size,
     };
-    let partial = media_cache::temporary(&directory)?;
+    let partial = media_cache::temporary(directory.clone()).await?;
     client
         .download_media(&thumb, partial.as_ref() as &Path)
         .await
         .context("Telegram sticker preview transfer failed")?;
-    let _owner = cache_owner;
-    match partial.persist_noclobber(&path) {
-        Ok(()) => Ok(path),
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(path),
-        Err(error) => Err(error.error).context("could not finish media cache file"),
-    }
+    media_cache::finish_fixed(partial, directory, path, cache_owner).await
 }

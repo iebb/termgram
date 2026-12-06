@@ -12,6 +12,7 @@ pub(super) struct Review {
 
 pub(super) async fn review(
     client: &Client,
+    rpc_cache: &super::SharedRpcCache,
     peer: PeerRef,
     id: i32,
     self_id: i64,
@@ -48,19 +49,18 @@ pub(super) async fn review(
     } else if peer.id == PeerId::user_unchecked(self_id) {
         vec![Scope::OnlyMe]
     } else {
-        let tl::enums::Config::Config(config) =
-            client.invoke(&tl::functions::help::GetConfig {}).await?;
-        let age = i64::from(config.date) - i64::from(raw.date);
+        let config = super::RpcCache::server_config(rpc_cache, client).await?;
+        let age = config.current_server_date() - i64::from(raw.date);
         let revoke = match &resolved {
             Peer::User(user) => {
                 let accessible = matches!(&user.raw, tl::enums::User::User(user) if !user.deleted && (!user.bot || user.support));
                 accessible
-                    && age < i64::from(config.revoke_pm_time_limit)
+                    && age < config.revoke_pm_time_limit
                     && (raw.out || config.revoke_pm_inbox)
             }
             Peer::Group(group) => {
                 let admin = matches!(&group.raw, tl::enums::Chat::Chat(chat) if chat.creator || chat.admin_rights.as_ref().is_some_and(|rights| { let tl::enums::ChatAdminRights::Rights(rights) = rights; rights.delete_messages }));
-                age < i64::from(config.revoke_time_limit) && (raw.out || admin)
+                age < config.revoke_time_limit && (raw.out || admin)
             }
             Peer::Channel(_) => false,
         };
@@ -79,13 +79,14 @@ pub(super) async fn review(
 
 pub(super) async fn delete(
     client: &Client,
+    rpc_cache: &super::SharedRpcCache,
     peer: PeerRef,
     id: i32,
     self_id: i64,
     expected: [u8; 32],
     scope: Scope,
 ) -> Result<()> {
-    let latest = review(client, peer, id, self_id).await?;
+    let latest = review(client, rpc_cache, peer, id, self_id).await?;
     ensure!(
         latest.revision == expected,
         "Message changed; reopen deletion to review the latest message"

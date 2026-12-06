@@ -73,9 +73,12 @@ impl Worker {
         self.cancel = Arc::default();
         let cancel = self.cancel.clone();
         let path = self.path.clone();
-        let runtime = tokio::runtime::Handle::current();
         self.jobs.spawn_blocking(move || {
-            let result = runtime.block_on(scan(&path, &request, &cancel));
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(anyhow::Error::from)
+                .and_then(|runtime| runtime.block_on(scan(&path, &request, &cancel)));
             (request.id, cancel, result)
         });
     }

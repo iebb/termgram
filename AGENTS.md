@@ -32,14 +32,14 @@ Rules of thumb:
 - Cache reads must tolerate missing or stale entries: treat vanished files and mismatched media ids as misses, never as errors.
 - Quasi-static RPC results are good TTL-cache candidates; message/media-derived data belongs in the `Store` with event-driven invalidation, not TTLs.
 
-Known worthwhile candidates (surveyed 2026-09, not yet implemented):
+Known worthwhile candidates (surveyed 2026-09):
 
 1. Memoize transcript rendering: `render_conversation` re-renders every message of the active chat on every frame (`src/ui/mod.rs:621`, `src/ui/transcript.rs`); cache rendered lines keyed by (message id, width, selection, content revision).
-2. Partial eviction in the encoded-image cache: any visible-set change clears all encoded protocols (`src/media.rs:111`); retain entries whose protocol allows it (Halfblocks/Sixel/iTerm2), keep the Kitty re-encode behavior.
-3. Session-cache `help::GetConfig` results: re-fetched on every delete review and edit (`src/telegram/deletion.rs`, `src/telegram/editing.rs`); revoke/edit limits are quasi-static.
-4. Share one full-chat-info cache between the `:info` popup (`src/app/chat_info.rs`, 60s TTL) and the reactions panel, which re-runs `GetFullChat`/`get_me` on every open (`src/telegram/reactions.rs`).
-5. TTL-cache account-wide notify defaults: `GetNotifySettings` runs twice per dialog refresh (`src/telegram/folders.rs:79`).
-6. Memoize `filtered_chat_indices` (`src/app.rs:2151`), recomputed on every chats-pane frame; key by (filter text, folder id, chats revision).
+2. Partial eviction in the encoded-image cache (`src/media.rs`): implemented — non-Kitty protocols retain still-visible entries while Kitty keeps full cleanup/re-encode.
+3. Session-cache `help::GetConfig` results (`src/telegram/mod.rs::RpcCache`): implemented with 1h TTL and elapsed-time server date adjustment.
+4. Share full-chat reaction limits and session-cache reaction globals (`src/telegram/mod.rs::RpcCache`, `src/telegram/chat_info.rs`, `src/telegram/reactions.rs`): implemented with 60s/30m TTLs and update-driven invalidation.
+5. TTL-cache account-wide notify defaults (`src/telegram/mod.rs::RpcCache`, `src/telegram/folders.rs`): implemented with 5m TTL and invalidation on `Update::NotifySettings`.
+6. Optimize `filtered_chat_indices` (`src/app.rs`): pin positions pre-indexed per call and ASCII case-insensitive fast path added; full frame-level memoization remains an option if needed for very large dialog lists.
 
 ## Git workflow and commit messages
 

@@ -2474,46 +2474,54 @@ async fn resolve_telegram_link(
 
 fn parse_telegram_link(value: &str) -> Result<TelegramLink> {
     let value = value.trim();
-    if let Some(query) = value.strip_prefix("tg://resolve?") {
-        let username = query_value(query, "domain").context("link has no Telegram username")?;
-        validate_username(username)?;
-        let message_id = query_value(query, "post")
-            .map(parse_message_id)
-            .transpose()?;
-        return Ok(TelegramLink::Public {
-            username: username.to_owned(),
-            message_id,
-        });
-    }
-    if let Some(query) = value.strip_prefix("tg://privatepost?") {
-        let channel =
-            query_value(query, "channel").context("private link has no channel identifier")?;
-        let post = query_value(query, "post").context("private link has no post identifier")?;
-        return Ok(TelegramLink::Private {
-            chat_id: private_chat_id(channel)?,
-            message_id: parse_message_id(post)?,
-        });
-    }
-
-    let without_scheme = value
-        .strip_prefix("https://")
-        .or_else(|| value.strip_prefix("http://"))
-        .unwrap_or(value);
-    let without_scheme = without_scheme
-        .strip_prefix("www.")
-        .unwrap_or(without_scheme);
-    let (host, path) = without_scheme
-        .split_once('/')
+    let parsed = url::Url::parse(value)
+        .or_else(|_| url::Url::parse(&format!("https://{value}")))
         .context("not a Telegram chat link")?;
-    if !matches!(host.to_ascii_lowercase().as_str(), "t.me" | "telegram.me") {
+    if parsed.scheme().eq_ignore_ascii_case("tg") {
+        let query = |name: &str| {
+            parsed
+                .query_pairs()
+                .find(|(k, v)| k == name && !v.is_empty())
+                .map(|(_, v)| v.into_owned())
+        };
+        return match parsed.host_str().map(str::to_ascii_lowercase).as_deref() {
+            Some("resolve") => {
+                let username = query("domain").context("link has no Telegram username")?;
+                validate_username(&username)?;
+                let message_id = query("post").as_deref().map(parse_message_id).transpose()?;
+                Ok(TelegramLink::Public {
+                    username,
+                    message_id,
+                })
+            }
+            Some("privatepost") => {
+                let channel = query("channel").context("private link has no channel identifier")?;
+                let post = query("post").context("private link has no post identifier")?;
+                Ok(TelegramLink::Private {
+                    chat_id: private_chat_id(&channel)?,
+                    message_id: parse_message_id(&post)?,
+                })
+            }
+            _ => bail!("not a Telegram chat link"),
+        };
+    }
+    if !matches!(parsed.scheme(), "https" | "http") {
+        bail!("not a t.me or telegram.me link");
+    }
+    let host = parsed
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    if !matches!(host, "t.me" | "telegram.me") {
         bail!("not a t.me or telegram.me link")
     }
-    let path = path
-        .split(['?', '#'])
-        .next()
-        .unwrap_or_default()
-        .trim_matches('/');
-    let mut parts: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let mut parts: Vec<_> = parsed
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.is_empty())
+        .collect();
     if parts
         .first()
         .is_some_and(|part| part.eq_ignore_ascii_case("s"))
@@ -2548,13 +2556,6 @@ fn parse_telegram_link(value: &str) -> Result<TelegramLink> {
     Ok(TelegramLink::Public {
         username: username.to_owned(),
         message_id,
-    })
-}
-
-fn query_value<'a>(query: &'a str, name: &str) -> Option<&'a str> {
-    query.split('&').find_map(|pair| {
-        let (key, value) = pair.split_once('=')?;
-        (key == name && !value.is_empty()).then_some(value)
     })
 }
 

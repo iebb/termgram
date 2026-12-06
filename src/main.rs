@@ -520,46 +520,69 @@ fn draw_interface(
     Ok(())
 }
 
-fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<CommandLine> {
-    let Some(command) = arguments.next() else {
-        return Ok(CommandLine::Tui);
-    };
-    match command.as_str() {
-        "--version" | "-V" => {
-            ensure_no_more_arguments(&mut arguments)?;
-            Ok(CommandLine::Version)
-        }
-        "--help" | "-h" => {
-            ensure_no_more_arguments(&mut arguments)?;
-            Ok(CommandLine::Help)
-        }
-        "update" => {
-            let mut channel = None;
-            for argument in arguments.by_ref() {
-                let selected = match argument.as_str() {
-                    "--stable" => ReleaseChannel::Stable,
-                    "--prerelease" => ReleaseChannel::Prerelease,
-                    "--help" | "-h" => {
-                        ensure_no_more_arguments(&mut arguments)?;
-                        return Ok(CommandLine::Help);
-                    }
-                    _ => bail!("unknown update option {argument:?}; run `tg --help`"),
-                };
-                if channel.replace(selected).is_some() {
-                    bail!("choose only one update channel");
-                }
-            }
-            Ok(CommandLine::Update(channel))
-        }
-        _ => bail!("unknown argument {command:?}; run `tg --help`"),
-    }
+#[derive(clap::Parser)]
+#[command(name = "tg", disable_help_flag = true, disable_version_flag = true)]
+struct CliArgs {
+    #[arg(short = 'V', long = "version")]
+    version: bool,
+    #[arg(short = 'h', long = "help")]
+    help: bool,
+    #[command(subcommand)]
+    command: Option<CliCommand>,
 }
 
-fn ensure_no_more_arguments(arguments: &mut impl Iterator<Item = String>) -> Result<()> {
-    if let Some(argument) = arguments.next() {
-        bail!("unexpected argument {argument:?}; run `tg --help`");
+#[derive(clap::Subcommand)]
+enum CliCommand {
+    #[command(disable_help_flag = true)]
+    Update {
+        #[arg(long, conflicts_with = "prerelease")]
+        stable: bool,
+        #[arg(long, conflicts_with = "stable")]
+        prerelease: bool,
+        #[arg(short = 'h', long = "help")]
+        help: bool,
+    },
+}
+
+fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<CommandLine> {
+    use clap::Parser as _;
+    let raw: Vec<String> = std::iter::once("tg".to_owned()).chain(arguments).collect();
+    let parsed = CliArgs::try_parse_from(&raw).map_err(|error| anyhow::anyhow!("{error}"))?;
+    if parsed.version {
+        if parsed.help || parsed.command.is_some() {
+            bail!("unexpected argument with --version; run `tg --help`");
+        }
+        return Ok(CommandLine::Version);
     }
-    Ok(())
+    if parsed.help {
+        if parsed.command.is_some() {
+            bail!("unexpected argument with --help; run `tg --help`");
+        }
+        return Ok(CommandLine::Help);
+    }
+    match parsed.command {
+        None => Ok(CommandLine::Tui),
+        Some(CliCommand::Update {
+            stable,
+            prerelease,
+            help,
+        }) => {
+            if help {
+                if stable || prerelease {
+                    bail!("unexpected argument with --help; run `tg --help`");
+                }
+                return Ok(CommandLine::Help);
+            }
+            let channel = if stable {
+                Some(ReleaseChannel::Stable)
+            } else if prerelease {
+                Some(ReleaseChannel::Prerelease)
+            } else {
+                None
+            };
+            Ok(CommandLine::Update(channel))
+        }
+    }
 }
 
 fn print_help() {

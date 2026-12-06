@@ -4272,7 +4272,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
- "toml",
  "unicode-segmentation",
  "unicode-width",
  "url",

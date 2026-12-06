@@ -1570,6 +1570,9 @@ impl App {
                 Vec::new()
             }
             NetworkEvent::AccountIdentity { user_id } => {
+                if self.account_user_id != Some(user_id) {
+                    self.completion = None;
+                }
                 self.account_user_id = Some(user_id);
                 Vec::new()
             }
@@ -2502,6 +2505,10 @@ impl App {
     }
 
     fn handle_paste(&mut self, text: &str) -> Vec<TelegramCommand> {
+        if let Some(input) = self.proxy_edit.as_mut() {
+            input.insert_str(&sanitize_terminal_line(text));
+            return Vec::new();
+        }
         if self.screen == Screen::Main && self.mode == Mode::Help && self.help.editing {
             self.help.query.insert_str(&sanitize_terminal_line(text));
             self.help.edited();
@@ -5061,6 +5068,19 @@ fn attachment_from_path(path: &Path) -> Attachment {
     }
 }
 
+fn spawn_detached(command: &mut Command) -> std::io::Result<()> {
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 fn reveal_path(path: &Path) -> std::io::Result<()> {
     if !path.is_file() {
         return Err(std::io::Error::new(
@@ -5068,32 +5088,29 @@ fn reveal_path(path: &Path) -> std::io::Result<()> {
             "downloaded file no longer exists",
         ));
     }
-    let mut child = reveal_path_platform(path)?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    reveal_path_platform(path)
 }
 
 #[cfg(target_os = "macos")]
-fn reveal_path_platform(path: &Path) -> std::io::Result<std::process::Child> {
-    Command::new("open").arg("-R").arg("--").arg(path).spawn()
+fn reveal_path_platform(path: &Path) -> std::io::Result<()> {
+    spawn_detached(Command::new("open").arg("-R").arg("--").arg(path))
 }
 
 #[cfg(target_os = "linux")]
-fn reveal_path_platform(path: &Path) -> std::io::Result<std::process::Child> {
-    let parent = path.parent().unwrap_or(path);
-    Command::new("xdg-open").arg(parent).spawn()
+fn reveal_path_platform(path: &Path) -> std::io::Result<()> {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let parent = resolved.parent().unwrap_or(&resolved);
+    spawn_detached(Command::new("xdg-open").arg("--").arg(parent))
 }
 
 #[cfg(target_os = "windows")]
-fn reveal_path_platform(path: &Path) -> std::io::Result<std::process::Child> {
+fn reveal_path_platform(path: &Path) -> std::io::Result<()> {
     let selection = format!("/select,{}", path.display());
-    Command::new("explorer.exe").arg(selection).spawn()
+    spawn_detached(Command::new("explorer.exe").arg(selection))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn reveal_path_platform(_path: &Path) -> std::io::Result<std::process::Child> {
+fn reveal_path_platform(_path: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "revealing files is unsupported on this platform",
@@ -5112,26 +5129,26 @@ fn open_external_url(url: &str) -> std::io::Result<()> {
             "only HTTP(S) links can be opened",
         ));
     }
-    open_external_url_platform(url).map(|_| ())
+    open_external_url_platform(url)
 }
 
 #[cfg(target_os = "macos")]
-fn open_external_url_platform(url: &str) -> std::io::Result<std::process::Child> {
-    Command::new("open").arg("-u").arg(url).spawn()
+fn open_external_url_platform(url: &str) -> std::io::Result<()> {
+    spawn_detached(Command::new("open").arg("-u").arg(url))
 }
 
 #[cfg(target_os = "linux")]
-fn open_external_url_platform(url: &str) -> std::io::Result<std::process::Child> {
-    Command::new("xdg-open").arg(url).spawn()
+fn open_external_url_platform(url: &str) -> std::io::Result<()> {
+    spawn_detached(Command::new("xdg-open").arg(url))
 }
 
 #[cfg(target_os = "windows")]
-fn open_external_url_platform(url: &str) -> std::io::Result<std::process::Child> {
-    Command::new("explorer.exe").arg(url).spawn()
+fn open_external_url_platform(url: &str) -> std::io::Result<()> {
+    spawn_detached(Command::new("explorer.exe").arg(url))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn open_external_url_platform(_url: &str) -> std::io::Result<std::process::Child> {
+fn open_external_url_platform(_url: &str) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "opening links is unsupported on this platform",

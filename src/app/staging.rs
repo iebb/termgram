@@ -69,16 +69,23 @@ impl App {
                 Input::ImagePaths(text) => Some(text),
                 _ => None,
             });
-            self.status_message = Some(
-                if let Some(text) = text {
-                    self.draft_data_mut(chat).input.insert_str(&text);
-                    "Previous attachment is still being prepared; pasted as text"
-                } else {
+            let refresh = if let Some(text) = text {
+                self.draft_data_mut(chat).input.insert_str(&text);
+                self.status_message =
+                    Some("Previous attachment is still being prepared; pasted as text".to_owned());
+                true
+            } else {
+                self.status_message = Some(
                     "An attachment is still being prepared; paste again when it finishes"
-                }
-                .to_owned(),
-            );
-            return Vec::new();
+                        .to_owned(),
+                );
+                false
+            };
+            return if refresh {
+                self.refresh_completion(chat)
+            } else {
+                Vec::new()
+            };
         }
         let key = self.draft_key(chat);
         let attachments = self.draft_attachments();

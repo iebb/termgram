@@ -244,12 +244,23 @@ impl Settings {
 /// # Errors
 /// Returns read or format errors without replacing an existing file.
 pub(crate) fn read_preferences<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
+    use std::io::Read as _;
+    const LIMIT: u64 = 1024 * 1024;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
         Err(error) => return Err(error.into()),
     };
-    if text.len() > 1024 * 1024 {
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        bail!("preferences must be a regular file");
+    }
+    if metadata.len() > LIMIT {
+        bail!("preferences exceed 1 MiB");
+    }
+    let file = fs::File::open(path)?;
+    let mut text = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > LIMIT {
         bail!("preferences exceed 1 MiB");
     }
     Ok(serde_json::from_str(&text)?)
@@ -354,6 +365,9 @@ pub struct ProxyResolution {
 /// Returns a human-readable reason when the value is not a `socks5://` or
 /// `http://` URL with a host and an explicit port.
 pub fn validate_proxy(value: &str) -> Result<(), String> {
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("proxy URL must not contain whitespace or control characters".to_owned());
+    }
     let url = url::Url::parse(value).map_err(|error| error.to_string())?;
     if !matches!(url.scheme(), "socks5" | "http") {
         return Err("the scheme must be socks5 or http".to_owned());

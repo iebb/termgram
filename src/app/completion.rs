@@ -240,6 +240,9 @@ impl App {
             }
         }
         let mut value = input.value().to_owned();
+        if start > end || !value.is_char_boundary(start) || !value.is_char_boundary(end) {
+            return;
+        }
         let tail = if space { " " } else { "" };
         value.replace_range(start..end, &format!("{insert}{tail}"));
         *input = crate::input::TextInput::with_cursor(value, start + insert.len() + tail.len());

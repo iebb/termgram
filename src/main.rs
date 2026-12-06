@@ -29,6 +29,7 @@ enum RuntimeEvent {
     DraftError(String),
     Clipboard(termgram::terminal::clipboard::Activity),
     Notification(termgram::notifications::delivery::Activity),
+    CommandCapacity,
     Tick,
 }
 
@@ -242,6 +243,8 @@ async fn main() -> Result<()> {
         }
 
         let animation_tick = wait_for_animation_tick(app.needs_animation());
+        let command_capacity =
+            wait_for_command_capacity(commands.as_ref(), !pending_commands.is_empty());
         let runtime_event = if let Some(network) = events.as_mut() {
             tokio::select! {
                 event = terminal.next_event() => RuntimeEvent::Terminal(event),
@@ -253,6 +256,7 @@ async fn main() -> Result<()> {
                 event = network.recv() => RuntimeEvent::Network(Box::new(event)),
                 (channel, result) = wait_for_update_check(&mut update_check) => RuntimeEvent::UpdateCheck { channel, result },
                 result = &mut shutdown_signal => RuntimeEvent::ShutdownSignal(result),
+                () = command_capacity => RuntimeEvent::CommandCapacity,
                 () = animation_tick => RuntimeEvent::Tick,
             }
         } else {
@@ -265,10 +269,14 @@ async fn main() -> Result<()> {
                 activity = notifications.next_activity(app.next_alert_deadline().into_iter().chain(app.next_poll_deadline()).chain(app.next_reaction_deadline()).chain(app.next_chat_info_deadline()).chain(app.next_presence_deadline()).min()) => RuntimeEvent::Notification(activity),
                 (channel, result) = wait_for_update_check(&mut update_check) => RuntimeEvent::UpdateCheck { channel, result },
                 result = &mut shutdown_signal => RuntimeEvent::ShutdownSignal(result),
+                () = command_capacity => RuntimeEvent::CommandCapacity,
                 () = animation_tick => RuntimeEvent::Tick,
             }
         };
-        redraw = !matches!(&runtime_event, RuntimeEvent::Tick) || app.needs_animation();
+        redraw = !matches!(
+            &runtime_event,
+            RuntimeEvent::Tick | RuntimeEvent::CommandCapacity
+        ) || app.needs_animation();
 
         let outgoing = match runtime_event {
             RuntimeEvent::Terminal(Some(Ok(Event::Key(key)))) => app.update(AppEvent::Key(key)),
@@ -297,7 +305,7 @@ async fn main() -> Result<()> {
                 app.terminal_background = Some(rgb.map(|channel| (channel >> 8) as u8));
                 Vec::new()
             }
-            RuntimeEvent::Terminal(Some(Ok(_))) => Vec::new(),
+            RuntimeEvent::Terminal(Some(Ok(_))) | RuntimeEvent::CommandCapacity => Vec::new(),
             RuntimeEvent::Terminal(Some(Err(error))) => {
                 runtime_error = Some(anyhow::Error::from(error).context("terminal input failed"));
                 app.handle_action(termgram::input::KeyAction::Quit)
@@ -684,6 +692,18 @@ async fn wait_for_configuration(
             .await
             .map_err(|e| format!("Configuration loader failed: {e}"))?,
         None => std::future::pending().await,
+    }
+}
+
+async fn wait_for_command_capacity(
+    commands: Option<&mpsc::Sender<TelegramCommand>>,
+    has_pending: bool,
+) {
+    match (commands, has_pending) {
+        (Some(sender), true) => {
+            let _ = sender.reserve().await;
+        }
+        _ => std::future::pending().await,
     }
 }
 

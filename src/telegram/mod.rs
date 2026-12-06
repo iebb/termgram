@@ -1903,7 +1903,20 @@ async fn handle_command(
                     .await?;
                 return Ok(false);
             }
-            let directory = ensure_download_dir(cache).await?;
+            let directory = match ensure_download_dir(cache).await {
+                Ok(directory) => directory,
+                Err(error) => {
+                    events
+                        .send(NetworkEvent::AttachmentDownloadFailed {
+                            request_id,
+                            chat_id,
+                            message_id,
+                            error: format!("{error:#}"),
+                        })
+                        .await?;
+                    return Ok(false);
+                }
+            };
             let client = client.clone();
             let cache_owner = cache.cache_owner.clone();
             transfers.spawn(async move {
@@ -2196,7 +2209,7 @@ async fn download_attachment(
         || "attachment".to_owned(),
         |attachment| attachment.display_name().to_owned(),
     );
-    let partial = media_cache::temporary(&directory)?;
+    let partial = media_cache::temporary(directory.clone()).await?;
     client
         .download_media(&media, partial.as_ref() as &Path)
         .await
@@ -2241,7 +2254,7 @@ async fn download_preview_thumbnail(
         .filter(|thumb| thumb.size() > 0)
         .max_by_key(PhotoSize::size)
         .context("Telegram did not provide a static thumbnail for this sticker")?;
-    let partial = media_cache::temporary(&directory)?;
+    let partial = media_cache::temporary(directory.clone()).await?;
     client
         .download_media(&thumbnail, partial.as_ref() as &Path)
         .await

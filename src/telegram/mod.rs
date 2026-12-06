@@ -2657,7 +2657,13 @@ fn parse_telegram_link(value: &str) -> Result<TelegramLink> {
     let parsed = url::Url::parse(value)
         .or_else(|_| url::Url::parse(&format!("https://{value}")))
         .context("not a Telegram chat link")?;
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        bail!("not a Telegram chat link");
+    }
     if parsed.scheme().eq_ignore_ascii_case("tg") {
+        if !parsed.path().is_empty() && parsed.path() != "/" {
+            bail!("not a Telegram chat link");
+        }
         let query = |name: &str| {
             parsed
                 .query_pairs()

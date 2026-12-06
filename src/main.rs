@@ -521,7 +521,12 @@ fn draw_interface(
 }
 
 #[derive(clap::Parser)]
-#[command(name = "tg", disable_help_flag = true, disable_version_flag = true)]
+#[command(
+    name = "tg",
+    disable_help_flag = true,
+    disable_version_flag = true,
+    disable_help_subcommand = true
+)]
 struct CliArgs {
     #[arg(short = 'V', long = "version")]
     version: bool,

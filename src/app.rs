@@ -4916,6 +4916,9 @@ impl App {
 }
 
 fn contains_case_insensitive(haystack: &str, lowercase_needle: &str) -> bool {
+    if lowercase_needle.is_empty() {
+        return true;
+    }
     if haystack.is_ascii() && lowercase_needle.is_ascii() {
         let needle = lowercase_needle.as_bytes();
         haystack
@@ -5145,7 +5148,7 @@ fn reveal_path_platform(path: &Path) -> std::io::Result<()> {
 fn reveal_path_platform(path: &Path) -> std::io::Result<()> {
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let parent = resolved.parent().unwrap_or(&resolved);
-    spawn_detached(Command::new("xdg-open").arg("--").arg(parent))
+    spawn_detached(Command::new("xdg-open").arg(parent))
 }
 
 #[cfg(target_os = "windows")]

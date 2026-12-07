@@ -1,28 +1,28 @@
 class Termgram < Formula
   desc "Focused, keyboard-first Telegram client for the terminal"
   homepage "https://github.com/iebb/termgram"
-  version "0.1.50"
+  version "0.1.52"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/iebb/termgram/releases/download/v0.1.50/termgram-0.1.50-macos.tar.gz"
-      sha256 "42e6b5c3c45ec7b4ea5c878dcb00f481759b6083d6cabcad9a8352bda3a174ba"
+      url "https://github.com/iebb/termgram/releases/download/v0.1.52/termgram-0.1.52-macos.tar.gz"
+      sha256 "1adf1188d652b934154b51e93addb452ddfab6e6ffd7ec281a0b816cfa984905"
     end
     on_intel do
-      url "https://github.com/iebb/termgram/releases/download/v0.1.50/termgram-0.1.50-macos-x86_64.tar.gz"
-      sha256 "57e309b5800674e65c7b08a7ef3a9f99cf24a4b396fdf56c7795cdf6fda402b2"
+      url "https://github.com/iebb/termgram/releases/download/v0.1.52/termgram-0.1.52-macos-x86_64.tar.gz"
+      sha256 "3443958e812578182466b607eeb82d9f37319292145a25809dabacdd44f71404"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/iebb/termgram/releases/download/v0.1.50/termgram-0.1.50-linux-aarch64.tar.gz"
-      sha256 "3b97c6f6071875ac521ce47ff23cd3456e0e331a7b51b6b7ca547285a1c0f1fb"
+      url "https://github.com/iebb/termgram/releases/download/v0.1.52/termgram-0.1.52-linux-aarch64.tar.gz"
+      sha256 "3ad7f3bf54c50cb63283da40d19964ecfbb8543ec8936cbe4daa66113eaf7f48"
     end
     on_intel do
-      url "https://github.com/iebb/termgram/releases/download/v0.1.50/termgram-0.1.50-linux.tar.gz"
-      sha256 "efeae0e66a385e3853d8c0ee6765d49f8ce8fd9b61d002652e9fc2d98f62f78a"
+      url "https://github.com/iebb/termgram/releases/download/v0.1.52/termgram-0.1.52-linux.tar.gz"
+      sha256 "e31a2de1490e9ecf2d9be55eb160877742d6b66724ccc4b1e7f5c49dad6eef83"
     end
   end
 

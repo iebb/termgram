@@ -1,17 +1,17 @@
 {
-    "version": "0.1.50",
+    "version": "0.1.52",
     "description": "Focused, keyboard-first Telegram client for the terminal",
     "homepage": "https://github.com/iebb/termgram",
     "license": "MIT",
     "notes": "Official release binaries include the project's Telegram application credentials; sign in with your Telegram account after starting tg.",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/iebb/termgram/releases/download/v0.1.50/termgram-0.1.50-windows.zip",
-            "hash": "3f0ef49903b96ba50ae171652e79319cbe17035471232ea077b979dd16e40797"
+            "url": "https://github.com/iebb/termgram/releases/download/v0.1.52/termgram-0.1.52-windows.zip",
+            "hash": "ce47a4f4ebdb0592921666b1e077546325f0cc0dacb1c8daa5dacf5fd49d481f"
         },
         "arm64": {
-            "url": "https://github.com/iebb/termgram/releases/download/v0.1.50/termgram-0.1.50-windows-aarch64.zip",
-            "hash": "04e02d93a755051c1d2d5edfe65909397832b87ce4461411a807c49dd7cf932e"
+            "url": "https://github.com/iebb/termgram/releases/download/v0.1.52/termgram-0.1.52-windows-aarch64.zip",
+            "hash": "d46e6753621548d306851c64c9eefccf0ede33bf5acdefad5bb434fefc7fee59"
         }
     },
     "bin": "tg.exe",

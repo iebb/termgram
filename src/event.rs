@@ -1660,6 +1660,9 @@ pub enum NetworkEvent {
         action: Option<crate::activity::Action>,
     },
     Error(String),
+    /// The authorization was terminated elsewhere; the worker has discarded
+    /// its auth keys and stopped so the account can sign in again.
+    SessionRevoked,
     Fatal(String),
 }
 

@@ -785,6 +785,7 @@ pub(super) async fn complete(
     }
     let response = match result {
         Ok(response) => response,
+        Err(error) if super::is_session_revoked(&error) => return Err(error),
         Err(error) => {
             let detail = if matches!(
                 command,

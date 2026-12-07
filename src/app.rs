@@ -2178,6 +2178,13 @@ impl App {
                 self.status_message = Some(sanitize_terminal_line(&message));
                 Vec::new()
             }
+            NetworkEvent::SessionRevoked => {
+                let account = self.active_account();
+                self.reset_for_account_switch(account);
+                self.status_message =
+                    Some("Telegram session is no longer authorized; sign in again".to_owned());
+                vec![TelegramCommand::SwitchAccount { account }]
+            }
             NetworkEvent::Fatal(message) => {
                 self.screen = Screen::Fatal(sanitize_terminal_text(&message));
                 Vec::new()
@@ -10784,6 +10791,17 @@ mod tests {
         app.handle_action(KeyAction::Escape);
         assert!(app.proxy_edit().is_none());
         assert_eq!(app.settings().proxy, "");
+    }
+
+    #[test]
+    fn revoked_session_restarts_the_active_account_for_sign_in() {
+        let mut app = App::new();
+        app.screen = Screen::Main;
+
+        let commands = app.handle_network(NetworkEvent::SessionRevoked);
+
+        assert_eq!(commands, [TelegramCommand::SwitchAccount { account: 1 }]);
+        assert_eq!(app.screen, Screen::Connecting);
     }
 
     #[test]

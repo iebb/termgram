@@ -1,30 +1,30 @@
 class TermgramPre < Formula
   desc "Focused, keyboard-first Telegram client for the terminal"
   homepage "https://github.com/iebb/termgram"
-  version "0.1.47"
+  version "0.1.54"
   license "MIT"
 
   conflicts_with "termgram", because: "both install the tg binary"
 
   on_macos do
     on_arm do
-      url "https://github.com/iebb/termgram/releases/download/v0.1.47/termgram-0.1.47-macos.tar.gz"
-      sha256 "2a14a06f49b303d80fe92cc1a59c3356b5c6d35c9d28593b730c578fa70e4869"
+      url "https://github.com/iebb/termgram/releases/download/v0.1.54/termgram-0.1.54-macos.tar.gz"
+      sha256 "29ade426133c16fe7c7e9a5a1e14a96ae2cb73dbc5ba89ce060e0f05e427eff4"
     end
     on_intel do
-      url "https://github.com/iebb/termgram/releases/download/v0.1.47/termgram-0.1.47-macos-x86_64.tar.gz"
-      sha256 "bcf492dcfed8364482c164d0b6db9d9f3df6ed55b97a752d7dad9a58353f9a7b"
+      url "https://github.com/iebb/termgram/releases/download/v0.1.54/termgram-0.1.54-macos-x86_64.tar.gz"
+      sha256 "9f4c63122a74aeca7560c9738f479f29b31ff71dc20c31ad5a71c6a5a6adc379"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/iebb/termgram/releases/download/v0.1.47/termgram-0.1.47-linux-aarch64.tar.gz"
-      sha256 "0827ddb7403e94c783f83b05256f5bccd9dc7298d2ea99f7d965725de904f80e"
+      url "https://github.com/iebb/termgram/releases/download/v0.1.54/termgram-0.1.54-linux-aarch64.tar.gz"
+      sha256 "9f9844142ea92cc43181934d2d407077ac0ee07e8044514d68b412e544bf6320"
     end
     on_intel do
-      url "https://github.com/iebb/termgram/releases/download/v0.1.47/termgram-0.1.47-linux.tar.gz"
-      sha256 "70dcbe88a4edc72998fdd24ad0bae28b2369f235c2ec0cdf753dea51c67beece"
+      url "https://github.com/iebb/termgram/releases/download/v0.1.54/termgram-0.1.54-linux.tar.gz"
+      sha256 "b2ba8eb72681f4060350f6d052dff63bb60d52d4e4ec1abce8fe92b9e4f8f42e"
     end
   end
 

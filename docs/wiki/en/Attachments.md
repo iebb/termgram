@@ -142,7 +142,9 @@ containing directory through `xdg-open` (selection support varies by file manage
 The file itself is not executed. `O` is an explicit reveal action even when the
 settings menu's Enter download behavior is **Keep in cache**.
 
-A single click selects media and shows its available keys. Press `o` to expand an
+A single click selects media and shows its available keys. Double-click the same
+cell on an image or sticker within 500 ms to reveal the original file, downloading
+it first if needed. This is equivalent to pressing `O`. Press `o` to expand an
 image or sticker in the terminal; Esc closes the preview, `i` replies, and `O`
 reveals the original file. Selection itself does not activate links, bot buttons
 or file-manager operations. Use `g n` / `g p` to cycle actionable items and Enter

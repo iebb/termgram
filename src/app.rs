@@ -55,6 +55,13 @@ const MAX_PREFETCH_BYTES: u64 = 2 * 1024 * 1024;
 
 type MessageHitRegion = (u16, u16, u16, (i32, Option<usize>));
 
+#[derive(Clone, Copy, Debug)]
+struct MediaClick {
+    target: (ChatId, i32, Option<i64>),
+    cell: (u16, u16),
+    at: std::time::Instant,
+}
+
 /// Download state for an attachment displayed in the conversation.
 #[derive(Clone, Debug)]
 pub struct MediaPreview {
@@ -364,6 +371,7 @@ pub struct App {
     /// Rendered message rows from the last frame. `None` selects the body;
     /// `Some` identifies an activatable attachment/link/button action.
     message_hit_regions: Vec<MessageHitRegion>,
+    last_media_click: Option<MediaClick>,
     /// Rendered chat rows: x start/end, y, filtered-list position.
     chat_hit_regions: Vec<(u16, u16, u16, usize)>,
     /// Rendered settings and account rows: x start/end, y, selection index.
@@ -486,6 +494,7 @@ impl Default for App {
             pending_telegram_link: None,
             linked_chat_ids: BTreeSet::new(),
             message_hit_regions: Vec::new(),
+            last_media_click: None,
             chat_hit_regions: Vec::new(),
             settings_hit_regions: Vec::new(),
             account_hit_regions: Vec::new(),
@@ -661,6 +670,7 @@ impl App {
 
     pub fn handle_key(&mut self, key: &KeyEvent) -> Vec<TelegramCommand> {
         use crate::keymap::{Context, Resolution};
+        self.last_media_click = None;
         // The proxy editor and the pre-connection screens need raw character
         // input: the editor edits a URL, and `p` is the proxy shortcut there.
         // Global bindings (quit, accounts) still apply as the fallback
@@ -1107,6 +1117,11 @@ impl App {
 
     #[allow(clippy::too_many_lines)]
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Vec<TelegramCommand> {
+        // A release between the two presses is normal; another press or scroll cancels the pair.
+        let previous = match mouse.kind {
+            MouseEventKind::Up(_) | MouseEventKind::Moved => None,
+            _ => self.last_media_click.take(),
+        };
         if matches!(self.mode, Mode::Status | Mode::Help) {
             let scroll = if self.mode == Mode::Status {
                 &mut self.configuration.status_scroll
@@ -1370,23 +1385,8 @@ impl App {
                     self.mode = Mode::Navigate;
                     self.select_message_id(message_id, false);
                     self.selected_action = action_index.unwrap_or(0);
-                    if action_index.is_some()
-                        && self
-                            .active_messages()
-                            .iter()
-                            .find(|message| message.id == message_id)
-                            .is_some_and(|message| {
-                                matches!(
-                                    self.message_actions(message).get(self.selected_action),
-                                    Some(
-                                        MessageAction::Reply
-                                            | MessageAction::Spoilers
-                                            | MessageAction::ExpandQuote
-                                    )
-                                )
-                            })
-                    {
-                        return self.activate_selected_message();
+                    if let Some(index) = action_index {
+                        return self.handle_action_click(message_id, index, mouse, previous);
                     }
                     return Vec::new();
                 }
@@ -1400,6 +1400,42 @@ impl App {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn handle_action_click(
+        &mut self,
+        message_id: i32,
+        index: usize,
+        mouse: MouseEvent,
+        previous: Option<MediaClick>,
+    ) -> Vec<TelegramCommand> {
+        let Some(message) = self.active_messages().iter().find(|m| m.id == message_id) else {
+            return Vec::new();
+        };
+        match self.message_actions(message).get(index) {
+            Some(MessageAction::Reply | MessageAction::Spoilers | MessageAction::ExpandQuote) => {
+                return self.activate_selected_message();
+            }
+            Some(MessageAction::Attachment) if message_id > 0 => {}
+            _ => return Vec::new(),
+        }
+        let Some(media) = message.attachment.as_ref().filter(|a| a.supports_preview()) else {
+            return Vec::new();
+        };
+        let click = MediaClick {
+            target: (message.chat_id, message_id, media.source_id),
+            cell: (mouse.column, mouse.row),
+            at: std::time::Instant::now(),
+        };
+        if previous.is_some_and(|last| {
+            last.target == click.target
+                && last.cell == click.cell
+                && click.at.duration_since(last.at) <= std::time::Duration::from_millis(500)
+        }) {
+            return self.reveal_selected_attachment();
+        }
+        self.last_media_click = Some(click);
+        Vec::new()
     }
 
     fn handle_reply_click(&mut self, mouse: MouseEvent) -> Vec<TelegramCommand> {
@@ -9319,6 +9355,23 @@ mod tests {
         assert!(app.handle_mouse(click(20, 8)).is_empty());
         assert_eq!(app.mode, Mode::Navigate);
         assert_eq!(app.selected_message, Some(21));
+        let mut double = app.clone();
+        double.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            ..click(20, 8)
+        });
+        assert!(matches!(
+            double.handle_mouse(click(20, 8)).as_slice(),
+            [TelegramCommand::DownloadAttachment { message_id: 21, .. }]
+        ));
+        assert!(double.reveal_after_download.contains(&(1, 21)));
+        assert!(double.last_media_click.is_none());
+
+        let mut slow = app.clone();
+        slow.last_media_click.as_mut().unwrap().at -= std::time::Duration::from_secs(1);
+        assert!(slow.handle_mouse(click(20, 8)).is_empty());
+        assert!(slow.handle_mouse(click(21, 8)).is_empty());
+        assert!(slow.reveal_after_download.is_empty());
         let commands = app.handle_key(&KeyEvent::new(KeyCode::Char('o'), Modifiers::empty()));
         assert_eq!(app.mode, Mode::Preview);
         assert!(matches!(

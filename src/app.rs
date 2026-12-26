@@ -50,8 +50,17 @@ use crate::{
 const PAGE_STEP: usize = 10;
 const MAX_MESSAGES_PER_CHAT: usize = 160;
 const MAX_CACHED_CHATS: usize = 12;
+const MAX_INLINE_DOWNLOADS: usize = 2;
+const MAX_PREFETCH_BYTES: u64 = 2 * 1024 * 1024;
 
 type MessageHitRegion = (u16, u16, u16, (i32, Option<usize>));
+
+#[derive(Clone, Copy, Debug)]
+struct MediaClick {
+    target: (ChatId, i32, Option<i64>),
+    cell: (u16, u16),
+    at: std::time::Instant,
+}
 
 /// Download state for an attachment displayed in the conversation.
 #[derive(Clone, Debug)]
@@ -63,6 +72,7 @@ pub struct MediaPreview {
     pub status: String,
     pub loading: bool,
     thumbnail: bool,
+    sticker_id: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -290,6 +300,8 @@ pub struct App {
     pub status_message: Option<String>,
     pub media_previews: BTreeMap<(ChatId, i32), MediaPreview>,
     pub media_slots: Vec<crate::media::MediaSlot>,
+    // Nearest offscreen media above and below the viewport, never read receipts.
+    pub(crate) nearby_media: [Option<(ChatId, i32)>; 2],
     next_preview_request_id: u64,
     available_update: Option<String>,
     pub tick: u64,
@@ -359,6 +371,7 @@ pub struct App {
     /// Rendered message rows from the last frame. `None` selects the body;
     /// `Some` identifies an activatable attachment/link/button action.
     message_hit_regions: Vec<MessageHitRegion>,
+    last_media_click: Option<MediaClick>,
     /// Rendered chat rows: x start/end, y, filtered-list position.
     chat_hit_regions: Vec<(u16, u16, u16, usize)>,
     /// Rendered settings and account rows: x start/end, y, selection index.
@@ -427,6 +440,7 @@ impl Default for App {
             status_message: None,
             media_previews: BTreeMap::new(),
             media_slots: Vec::new(),
+            nearby_media: [None; 2],
             next_preview_request_id: 1,
             available_update: None,
             tick: 0,
@@ -480,6 +494,7 @@ impl Default for App {
             pending_telegram_link: None,
             linked_chat_ids: BTreeSet::new(),
             message_hit_regions: Vec::new(),
+            last_media_click: None,
             chat_hit_regions: Vec::new(),
             settings_hit_regions: Vec::new(),
             account_hit_regions: Vec::new(),
@@ -625,6 +640,7 @@ impl App {
     /// render them (for example a terminal-too-small warning).
     pub fn clear_message_hit_regions(&mut self) {
         self.media_slots.clear();
+        self.nearby_media = [None; 2];
         self.reads.visible = None;
         self.reads.visible_mentions.clear();
         self.message_hit_regions.clear();
@@ -654,6 +670,7 @@ impl App {
 
     pub fn handle_key(&mut self, key: &KeyEvent) -> Vec<TelegramCommand> {
         use crate::keymap::{Context, Resolution};
+        self.last_media_click = None;
         // The proxy editor and the pre-connection screens need raw character
         // input: the editor edits a URL, and `p` is the proxy shortcut there.
         // Global bindings (quit, accounts) still apply as the fallback
@@ -1100,6 +1117,11 @@ impl App {
 
     #[allow(clippy::too_many_lines)]
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Vec<TelegramCommand> {
+        // A release between the two presses is normal; another press or scroll cancels the pair.
+        let previous = match mouse.kind {
+            MouseEventKind::Up(_) | MouseEventKind::Moved => None,
+            _ => self.last_media_click.take(),
+        };
         if matches!(self.mode, Mode::Status | Mode::Help) {
             let scroll = if self.mode == Mode::Status {
                 &mut self.configuration.status_scroll
@@ -1363,23 +1385,8 @@ impl App {
                     self.mode = Mode::Navigate;
                     self.select_message_id(message_id, false);
                     self.selected_action = action_index.unwrap_or(0);
-                    if action_index.is_some()
-                        && self
-                            .active_messages()
-                            .iter()
-                            .find(|message| message.id == message_id)
-                            .is_some_and(|message| {
-                                matches!(
-                                    self.message_actions(message).get(self.selected_action),
-                                    Some(
-                                        MessageAction::Reply
-                                            | MessageAction::Spoilers
-                                            | MessageAction::ExpandQuote
-                                    )
-                                )
-                            })
-                    {
-                        return self.activate_selected_message();
+                    if let Some(index) = action_index {
+                        return self.handle_action_click(message_id, index, mouse, previous);
                     }
                     return Vec::new();
                 }
@@ -1393,6 +1400,42 @@ impl App {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn handle_action_click(
+        &mut self,
+        message_id: i32,
+        index: usize,
+        mouse: MouseEvent,
+        previous: Option<MediaClick>,
+    ) -> Vec<TelegramCommand> {
+        let Some(message) = self.active_messages().iter().find(|m| m.id == message_id) else {
+            return Vec::new();
+        };
+        match self.message_actions(message).get(index) {
+            Some(MessageAction::Reply | MessageAction::Spoilers | MessageAction::ExpandQuote) => {
+                return self.activate_selected_message();
+            }
+            Some(MessageAction::Attachment) if message_id > 0 => {}
+            _ => return Vec::new(),
+        }
+        let Some(media) = message.attachment.as_ref().filter(|a| a.supports_preview()) else {
+            return Vec::new();
+        };
+        let click = MediaClick {
+            target: (message.chat_id, message_id, media.source_id),
+            cell: (mouse.column, mouse.row),
+            at: std::time::Instant::now(),
+        };
+        if previous.is_some_and(|last| {
+            last.target == click.target
+                && last.cell == click.cell
+                && click.at.duration_since(last.at) <= std::time::Duration::from_millis(500)
+        }) {
+            return self.reveal_selected_attachment();
+        }
+        self.last_media_click = Some(click);
+        Vec::new()
     }
 
     fn handle_reply_click(&mut self, mouse: MouseEvent) -> Vec<TelegramCommand> {
@@ -3409,6 +3452,9 @@ impl App {
                 buttons: Vec::new(),
             };
             commands.extend(self.receive_message(pending, true, false));
+            if as_photo && self.keymap.messages.images.inline() {
+                self.pending_preview(chat_id, local_id, path.clone());
+            }
             commands.push(TelegramCommand::SendAttachment {
                 chat_id,
                 local_id,
@@ -3694,21 +3740,62 @@ impl App {
         Vec::new()
     }
 
+    // Never register the user's upload source as a downloaded Telegram file.
+    fn pending_preview(&mut self, chat_id: ChatId, message_id: i32, path: PathBuf) {
+        self.media_previews.insert(
+            (chat_id, message_id),
+            MediaPreview {
+                chat_id,
+                message_id,
+                request_id: self.next_preview_request_id,
+                path: Some(path),
+                status: String::new(),
+                loading: false,
+                thumbnail: false,
+                sticker_id: None,
+            },
+        );
+        self.next_preview_request_id = self.next_preview_request_id.wrapping_add(1);
+    }
+
     fn request_media_preview(
         &mut self,
         chat_id: ChatId,
         message_id: i32,
         attachment: &Attachment,
     ) -> Vec<TelegramCommand> {
-        if self.media_previews.contains_key(&(chat_id, message_id)) {
+        if message_id <= 0 || self.media_previews.contains_key(&(chat_id, message_id)) {
             return Vec::new();
         }
         let thumbnail = attachment.preview_uses_thumbnail();
-        let path = (!thumbnail)
+        let sticker_id = attachment
+            .source_id
+            .filter(|_| attachment.kind == AttachmentKind::Sticker);
+        let mut path = (!thumbnail)
             .then(|| self.downloaded_attachments.get(&(chat_id, message_id)))
             .flatten()
             .filter(|path| path.is_file())
             .cloned();
+        if let Some(id) = sticker_id.filter(|_| path.is_none()) {
+            if thumbnail {
+                path = self.stickers.cached_thumb(id);
+            }
+            if path.is_none() {
+                for preview in self
+                    .media_previews
+                    .values()
+                    .filter(|p| p.sticker_id == Some(id) && p.thumbnail == thumbnail)
+                {
+                    if preview.loading {
+                        return Vec::new();
+                    }
+                    if let Some(ready) = preview.path.as_ref().filter(|p| p.is_file()) {
+                        path = Some(ready.clone());
+                        break;
+                    }
+                }
+            }
+        }
         let request_id = self.next_preview_request_id;
         self.next_preview_request_id = self.next_preview_request_id.wrapping_add(1);
         let loading = path.is_none();
@@ -3723,12 +3810,15 @@ impl App {
                     "Loading static sticker preview…"
                 } else if loading {
                     "Loading image…"
+                } else if thumbnail {
+                    "Animated sticker · static preview"
                 } else {
                     ""
                 }
                 .to_owned(),
                 loading,
                 thumbnail,
+                sticker_id,
             },
         );
         if loading {
@@ -3743,26 +3833,29 @@ impl App {
         }
     }
 
-    /// Request only visible attachments, with a small shared download budget.
+    /// Prefer visible media. At most one speculative transfer can occupy a slot.
     pub fn request_visible_media(&mut self) -> Vec<TelegramCommand> {
         self.media_previews.retain(|&(chat_id, message_id), _| {
             self.messages
                 .get(&chat_id)
                 .is_some_and(|messages| messages.iter().any(|m| m.id == message_id))
         });
-        let mut budget =
-            2_usize.saturating_sub(self.media_previews.values().filter(|p| p.loading).count());
+        let mut budget = MAX_INLINE_DOWNLOADS
+            .saturating_sub(self.media_previews.values().filter(|p| p.loading).count());
         let mut commands = Vec::new();
-        for slot in self.media_slots.clone() {
+        for index in 0..self.media_slots.len() {
             let crate::media::MediaSource::Message {
                 chat_id,
                 message_id,
-            } = slot.source
+            } = self.media_slots[index].source
             else {
                 continue;
             };
             if budget == 0 {
                 break;
+            }
+            if self.media_previews.contains_key(&(chat_id, message_id)) {
+                continue;
             }
             let Some(attachment) = self
                 .messages
@@ -3775,6 +3868,38 @@ impl App {
             let requested = self.request_media_preview(chat_id, message_id, &attachment);
             budget = budget.saturating_sub(requested.len());
             commands.extend(requested);
+        }
+        if budget == MAX_INLINE_DOWNLOADS
+            && self.sync_target().is_some()
+            && matches!(self.mode, Mode::Navigate | Mode::Compose)
+            && self.connection == ConnectionStatus::Online
+            && self.keymap.messages.images.inline()
+        {
+            for (chat_id, message_id) in self.nearby_media.into_iter().flatten() {
+                if self.active_chat_id != Some(chat_id)
+                    || self.media_previews.contains_key(&(chat_id, message_id))
+                {
+                    continue;
+                }
+                let Some(attachment) = self
+                    .messages
+                    .get(&chat_id)
+                    .and_then(|messages| messages.iter().find(|m| m.id == message_id))
+                    .and_then(|m| m.attachment.as_ref())
+                    .filter(|a| {
+                        a.supports_preview()
+                            && (a.kind == AttachmentKind::Sticker
+                                || a.size.is_some_and(|bytes| bytes <= MAX_PREFETCH_BYTES))
+                    })
+                    .cloned()
+                else {
+                    continue;
+                };
+                commands.extend(self.request_media_preview(chat_id, message_id, &attachment));
+                if !commands.is_empty() {
+                    break;
+                }
+            }
         }
         commands
     }
@@ -4400,6 +4525,7 @@ impl App {
 
     fn confirm_message(&mut self, local_id: i32, message: Message) -> Vec<TelegramCommand> {
         let chat_id = message.chat_id;
+        self.media_previews.remove(&(chat_id, local_id));
         let attachment_send = message.attachment.is_some()
             || self
                 .messages
@@ -5686,6 +5812,23 @@ mod tests {
         assert!(app.run_binding("sticker_set_previous", 1).is_empty());
         assert!(app.run_binding("sticker_set_previous", 1).is_empty());
         assert_eq!(app.stickers.panel.as_ref().unwrap().section, 0);
+        // Two visible columns and one row: fill those first, then warm the next row.
+        let mut small = app.clone();
+        let mut narrow =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(56, 16)).unwrap();
+        narrow
+            .draw(|frame| crate::ui::render(frame, &mut small))
+            .unwrap();
+        assert_eq!(small.stickers.hit_cells.len(), 2);
+        let ids: Vec<_> = small
+            .request_sticker_thumbs()
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                TelegramCommand::DownloadStickerThumb { sticker, .. } => Some(sticker.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, [1, 2, 3, 4]);
         // Render the overlay to expose rows and cells to the mouse.
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
@@ -8987,6 +9130,86 @@ mod tests {
     }
 
     #[test]
+    fn pending_photo_shows_local_file_without_a_download() {
+        let mut app = ready_app();
+        open_first(&mut app);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("upload.png");
+        image::RgbImage::new(2, 2).save(&path).unwrap();
+        prepare_file(&mut app, &path);
+        let sent = app.send_draft(1);
+        assert!(matches!(
+            sent.as_slice(),
+            [TelegramCommand::SendAttachment { .. }]
+        ));
+        assert_eq!(
+            app.media_previews[&(1, -1)].path,
+            Some(path.canonicalize().unwrap())
+        );
+        assert!(app.downloaded_attachments.is_empty());
+        app.confirm_message(-1, message(21, 1, "", true));
+        assert!(!app.media_previews.contains_key(&(1, -1)));
+    }
+
+    #[test]
+    fn nearby_stickers_wait_for_visible_media_and_reuse_downloads() {
+        let mut app = ready_app();
+        open_first(&mut app);
+        app.connection = crate::event::ConnectionStatus::Online;
+        for id in 21..=25 {
+            let mut m = message(id, 1, "", false);
+            m.attachment = Some(Attachment {
+                source_id: Some(if id >= 24 { 42 } else { i64::from(id) }),
+                kind: AttachmentKind::Sticker,
+                file_name: None,
+                mime_type: Some("image/webp".to_owned()),
+                size: Some(512),
+                fallback_emoji: None,
+            });
+            app.handle_network(NetworkEvent::NewMessage(m));
+        }
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 22)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let (_, nearby) = app.nearby_media[0].unwrap();
+        assert!(nearby < 24);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let commands = app.request_visible_media();
+        assert_eq!(commands.len(), 2);
+        assert!(app.request_visible_media().is_empty());
+        for cmd in commands {
+            let TelegramCommand::DownloadPreview {
+                chat_id,
+                message_id,
+                request_id,
+                ..
+            } = cmd
+            else {
+                panic!("preview expected")
+            };
+            assert!(matches!(message_id, 23 | 24));
+            app.handle_network(NetworkEvent::PreviewDownloaded {
+                chat_id,
+                message_id,
+                request_id,
+                path: file.path().to_owned(),
+            });
+        }
+        app.terminal_focused = false;
+        assert!(app.request_visible_media().is_empty());
+        assert_eq!(
+            app.media_previews[&(1, 25)].path.as_deref(),
+            Some(file.path())
+        );
+        app.terminal_focused = true;
+        assert!(matches!(app.request_visible_media().as_slice(),
+            [TelegramCommand::DownloadPreview { message_id, .. }] if *message_id == nearby));
+        assert!(app.request_visible_media().is_empty());
+    }
+
+    #[test]
     fn inline_media_downloads_are_bounded_and_ignore_superseded_messages() {
         let mut app = ready_app();
         open_first(&mut app);
@@ -9132,6 +9355,23 @@ mod tests {
         assert!(app.handle_mouse(click(20, 8)).is_empty());
         assert_eq!(app.mode, Mode::Navigate);
         assert_eq!(app.selected_message, Some(21));
+        let mut double = app.clone();
+        double.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            ..click(20, 8)
+        });
+        assert!(matches!(
+            double.handle_mouse(click(20, 8)).as_slice(),
+            [TelegramCommand::DownloadAttachment { message_id: 21, .. }]
+        ));
+        assert!(double.reveal_after_download.contains(&(1, 21)));
+        assert!(double.last_media_click.is_none());
+
+        let mut slow = app.clone();
+        slow.last_media_click.as_mut().unwrap().at -= std::time::Duration::from_secs(1);
+        assert!(slow.handle_mouse(click(20, 8)).is_empty());
+        assert!(slow.handle_mouse(click(21, 8)).is_empty());
+        assert!(slow.reveal_after_download.is_empty());
         let commands = app.handle_key(&KeyEvent::new(KeyCode::Char('o'), Modifiers::empty()));
         assert_eq!(app.mode, Mode::Preview);
         assert!(matches!(

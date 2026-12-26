@@ -2413,23 +2413,12 @@ async fn download_attachment(
     let media = message
         .media()
         .context("the message does not contain downloadable media")?;
-    if !matches!(
-        media,
-        Media::Photo(_) | Media::Document(_) | Media::Sticker(_)
-    ) {
-        bail!("this type of Telegram media is not downloadable")
-    }
-
-    if expected_media_id.is_some()
-        && attachment_from_media(&media).and_then(|attachment| attachment.source_id)
-            != expected_media_id
-    {
+    let attachment = attachment_from_media(&media)
+        .context("this message no longer has a downloadable attachment")?;
+    if expected_media_id.is_some() && attachment.source_id != expected_media_id {
         bail!("Attachment changed; refresh the message before opening it");
     }
-    let suggested_name = attachment_from_media(&media).map_or_else(
-        || "attachment".to_owned(),
-        |attachment| attachment.display_name().to_owned(),
-    );
+    let suggested_name = attachment.display_name();
     let partial = media_cache::temporary(directory.clone()).await?;
     client
         .download_media(&media, partial.as_ref() as &Path)
@@ -2440,7 +2429,7 @@ async fn download_attachment(
         directory,
         chat_id,
         message_id,
-        &suggested_name,
+        suggested_name,
         cache_owner,
     )
     .await
@@ -3242,17 +3231,32 @@ fn message_preview_with_media(text: &str, media: Option<&Media>) -> String {
     }
 }
 
+fn document_id(document: &grammers_client::media::Document) -> Option<i64> {
+    match document.raw.document.as_ref()? {
+        tl::enums::Document::Document(raw) => Some(raw.id),
+        tl::enums::Document::Empty(_) => None,
+    }
+}
+
 fn attachment_from_media(media: &Media) -> Option<Attachment> {
+    // Expired media can retain its envelope without a downloadable payload.
+    // Grammers' id() and name() assume the inner object is present.
     match media {
-        Media::Photo(photo) => Some(Attachment {
-            source_id: Some(photo.id()),
-            kind: AttachmentKind::Photo,
-            file_name: Some("photo.jpg".to_owned()),
-            mime_type: Some("image/jpeg".to_owned()),
-            size: photo.size().and_then(|size| u64::try_from(size).ok()),
-            fallback_emoji: None,
-        }),
+        Media::Photo(photo) => {
+            let tl::enums::Photo::Photo(raw) = photo.raw.photo.as_ref()? else {
+                return None;
+            };
+            Some(Attachment {
+                source_id: Some(raw.id),
+                kind: AttachmentKind::Photo,
+                file_name: Some("photo.jpg".to_owned()),
+                mime_type: Some("image/jpeg".to_owned()),
+                size: photo.size().and_then(|size| u64::try_from(size).ok()),
+                fallback_emoji: None,
+            })
+        }
         Media::Document(document) => {
+            let id = document_id(document)?;
             let mime_type = document.mime_type().map(ToOwned::to_owned);
             let kind = match mime_type.as_deref() {
                 Some(mime) if mime.starts_with("video/") => AttachmentKind::Video,
@@ -3260,7 +3264,7 @@ fn attachment_from_media(media: &Media) -> Option<Attachment> {
                 _ => AttachmentKind::File,
             };
             Some(Attachment {
-                source_id: Some(document.id()),
+                source_id: Some(id),
                 kind,
                 file_name: safe_media_name(document.name()),
                 mime_type,
@@ -3269,7 +3273,7 @@ fn attachment_from_media(media: &Media) -> Option<Attachment> {
             })
         }
         Media::Sticker(sticker) => Some(Attachment {
-            source_id: Some(sticker.document.id()),
+            source_id: Some(document_id(&sticker.document)?),
             kind: AttachmentKind::Sticker,
             file_name: safe_media_name(sticker.document.name())
                 .or_else(|| Some(default_sticker_name(sticker.document.mime_type()).to_owned())),
@@ -3346,6 +3350,64 @@ mod tests {
         parse_telegram_link, qr_login_url, qr_refresh_delay, reconcile_dialog_snapshot,
         sanitize_download_name, take_auth_interruption, username_or_sender, utf16_entity_text,
     };
+
+    #[test]
+    fn missing_media_payloads_are_not_downloadable() {
+        use tl::types::{DocumentEmpty, MessageMediaDocument, MessageMediaPhoto, PhotoEmpty};
+
+        for photo in [None, Some(PhotoEmpty { id: 42 }.into())] {
+            let media = super::Media::from_raw(
+                MessageMediaPhoto {
+                    spoiler: false,
+                    live_photo: false,
+                    photo,
+                    ttl_seconds: Some(10),
+                    video: None,
+                }
+                .into(),
+            )
+            .unwrap();
+            assert!(super::attachment_from_media(&media).is_none());
+            assert!(super::message_preview_with_media("caption", Some(&media)).contains("caption"));
+        }
+        for document in [None, Some(DocumentEmpty { id: 43 }.into())] {
+            let media = super::Media::from_raw(
+                MessageMediaDocument {
+                    nopremium: false,
+                    spoiler: false,
+                    video: true,
+                    round: false,
+                    voice: false,
+                    document,
+                    alt_documents: None,
+                    video_cover: None,
+                    video_timestamp: None,
+                    ttl_seconds: Some(10),
+                }
+                .into(),
+            )
+            .unwrap();
+            assert!(super::attachment_from_media(&media).is_none());
+        }
+    }
+
+    #[test]
+    fn photo_without_thumbnails_keeps_its_attachment_id() {
+        let photo = tl::types::Photo {
+            has_stickers: false,
+            id: 42,
+            access_hash: 0,
+            file_reference: vec![],
+            date: 0,
+            sizes: vec![],
+            video_sizes: None,
+            dc_id: 1,
+        };
+        let media = super::Media::Photo(grammers_client::media::Photo::from_raw(photo.into()));
+        let attachment = super::attachment_from_media(&media).unwrap();
+        assert_eq!(attachment.source_id, Some(42));
+        assert_eq!(attachment.display_name(), "photo.jpg");
+    }
 
     #[test]
     fn only_post_login_401_errors_mean_the_session_was_revoked() {

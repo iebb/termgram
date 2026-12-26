@@ -163,9 +163,13 @@ are cleaned before the next transfer. The account cache has one process owner,
 and outstanding media tasks retain its lock through cleanup. This also prevents
 two clients from independently advancing one message-cache checkpoint.
 
-Photos, image documents and stickers preview in the timeline. Only visible
-previews are requested, with at most two preview downloads pending in the app;
-all network transfers share a bounded worker. Animated TGS/WebM stickers show
+Photos, image documents and stickers preview in the timeline. Visible previews
+take priority, with at most two inline requests pending. In a focused online
+conversation, an idle queue can prefetch the nearest media within one screen
+above and below, one at a time. Only stickers and images of known size up to
+2 MiB qualify. Prefetching does not mark messages read. Pending photos use a
+local preview until Telegram confirms the message.
+All network transfers share a bounded worker. Animated TGS/WebM stickers show
 Telegram's raster thumbnail and are labeled as static previews. Failed previews
 remain retryable through `o` or Enter after selection. Ctrl-L redraws; terminal protocol details
 are in [Terminal](Terminal.md). Use `:attach` to prepare local files before sending.

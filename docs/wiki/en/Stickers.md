@@ -30,8 +30,11 @@ Grid cells render each sticker's static raster thumbnail with the same inline
 image pipeline as message previews; cells whose thumbnail has not downloaded
 yet show the sticker's emoji. Animated TGS/WebM stickers use their static
 thumbnail, which is expected. With no cache and lists still loading, the panel
-shows a loading notice; empty sections say so. Thumbnails download lazily, at
-most four transfers in flight, and persist in the media cache per document.
+shows a loading notice; empty sections say so. The panel requests visible
+thumbnails first, then the next and previous rows while focused. Scrolling
+reprioritizes queued work. Up to four requests can be outstanding. Thumbnails
+persist per document and appear immediately on pending sends when cached.
+Repeated stickers in chat can share one preview.
 
 Sending honors the current reply: the sticker attaches the reply target and
 clears the reply state, exactly like sending the draft, but the draft text is

@@ -642,7 +642,7 @@ fn render_conversation(frame: &mut Frame<'_>, area: Rect, app: &mut AppState) {
                 .map(|(row, action)| (content_start.saturating_add(row), Some(action))),
         );
         lines.extend(rendered.lines);
-        if message.id > 0
+        if (message.id > 0 || app.media_previews.contains_key(&(chat_id, message.id)))
             && app.keymap.messages.images.inline()
             && let Some(attachment) = message.attachment.as_ref().filter(|a| a.supports_preview())
         {
@@ -662,7 +662,7 @@ fn render_conversation(frame: &mut Frame<'_>, area: Rect, app: &mut AppState) {
                 },
             );
             if height > 0 && width > 0 {
-                media_rows.push((message.id, lines.len(), width, height));
+                media_rows.push((message.id, lines.len(), width, height, attachment));
                 hit_rows.extend(
                     (lines.len()..lines.len() + usize::from(height)).map(|row| (row, body_action)),
                 );
@@ -745,8 +745,17 @@ fn render_conversation(frame: &mut Frame<'_>, area: Rect, app: &mut AppState) {
         .take(available)
         .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(Text::from(visible_lines)), inner);
-    for (message_id, row, width, height) in media_rows {
-        if row >= scroll.saturating_add(available) || row + usize::from(height) <= scroll {
+    let bottom = scroll.saturating_add(available);
+    for (message_id, row, width, height, attachment) in media_rows {
+        let end = row.saturating_add(usize::from(height));
+        if row >= bottom || end <= scroll {
+            if message_id > 0 && available > 0 {
+                if end <= scroll && scroll - end < available {
+                    app.nearby_media[0] = Some((chat_id, message_id));
+                } else if row >= bottom && row - bottom < available {
+                    app.nearby_media[1].get_or_insert((chat_id, message_id));
+                }
+            }
             continue;
         }
         let offset = if row >= scroll {
@@ -771,16 +780,22 @@ fn render_conversation(frame: &mut Frame<'_>, area: Rect, app: &mut AppState) {
             offset,
             size: ratatui::layout::Size::new(width, height),
         });
-        let pending = app
-            .media_previews
-            .get(&(chat_id, message_id))
-            .is_none_or(|preview| preview.path.is_none());
-        if pending {
+        let preview = app.media_previews.get(&(chat_id, message_id));
+        if preview.is_none_or(|preview| preview.path.is_none()) {
+            let label = if preview.is_some_and(|p| !p.loading) {
+                "Preview unavailable"
+            } else {
+                attachment
+                    .fallback_emoji
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Loading…")
+            };
             let y = inner
                 .y
                 .saturating_add(clamp_u16(row.saturating_sub(scroll)));
             frame.render_widget(
-                Paragraph::new("▧").style(Style::default().fg(MUTED)),
+                Paragraph::new(label).style(Style::default().fg(MUTED)),
                 Rect::new(viewport.x, y, width, 1),
             );
         }

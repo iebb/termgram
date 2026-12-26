@@ -94,6 +94,8 @@ fn render_sections(frame: &mut Frame<'_>, area: Rect, app: &mut AppState) {
 
 #[allow(clippy::too_many_lines)]
 fn render_grid(frame: &mut Frame<'_>, area: Rect, app: &mut AppState) {
+    // Recompute priorities after a scroll or section switch; keep in-flight work.
+    app.stickers.reset_thumb_queue();
     app.stickers.hit_cells.clear();
     let cols = (usize::from(area.width) / usize::from(CELL_WIDTH)).max(1);
     let rows = (usize::from(area.height) / usize::from(CELL_HEIGHT)).max(1);
@@ -172,8 +174,16 @@ fn render_grid(frame: &mut Frame<'_>, area: Rect, app: &mut AppState) {
         );
         return;
     }
-    let visible: Vec<StickerRef> = data.iter().skip(top).take(per_page).cloned().collect();
-    for (offset, sticker) in visible.iter().enumerate() {
+    let nearby = if app.terminal_focused { cols.min(8) } else { 0 };
+    let cells: Vec<StickerRef> = data
+        .iter()
+        .skip(top)
+        .take(per_page + nearby)
+        .chain(data.iter().take(top).rev().take(nearby))
+        .cloned()
+        .collect();
+    let visible = data.len().saturating_sub(top).min(per_page);
+    for (offset, sticker) in cells[..visible].iter().enumerate() {
         let index = top + offset;
         let column = clamp_u16(offset % cols);
         let row = clamp_u16(offset / cols);
@@ -227,6 +237,9 @@ fn render_grid(frame: &mut Frame<'_>, area: Rect, app: &mut AppState) {
             );
             app.stickers.queue_thumb(sticker);
         }
+    }
+    for sticker in &cells[visible..] {
+        app.stickers.queue_thumb(sticker);
     }
 }
 

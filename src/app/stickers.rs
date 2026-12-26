@@ -35,6 +35,17 @@ pub struct State {
 }
 
 impl State {
+    pub(super) fn cached_thumb(&self, id: i64) -> Option<PathBuf> {
+        match self.thumb(id) {
+            Some(Thumb::Ready(path)) if path.is_file() => Some(path.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn reset_thumb_queue(&mut self) {
+        self.queued_thumbs.clear();
+    }
+
     fn insert_documents(&mut self, set_id: i64, state: SetDocuments) {
         if self.documents.len() >= MAX_CACHED_STICKER_SETS
             && !self.documents.contains_key(&set_id)
@@ -408,6 +419,11 @@ impl App {
             buttons: Vec::new(),
         };
         let mut commands = self.receive_message(pending, true, false);
+        if self.keymap.messages.images.inline()
+            && let Some(path) = self.stickers.cached_thumb(sticker.id)
+        {
+            self.pending_preview(chat_id, local_id, path);
+        }
         commands.push(TelegramCommand::SendSticker {
             chat_id,
             local_id,
@@ -572,7 +588,7 @@ impl App {
         self.clamp_sticker_selection();
     }
 
-    /// Called after drawing: visible cells queue their thumbnails, and a small
+    /// Called after drawing: visible cells precede nearby rows, and a small
     /// download budget keeps at most a few transfers in flight.
     pub fn request_sticker_thumbs(&mut self) -> Vec<TelegramCommand> {
         if self.mode != Mode::Stickers || self.stickers.panel.is_none() {
